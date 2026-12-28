@@ -210,7 +210,7 @@ The kernel's interface has twelve methods and three kinds of object: memory, tim
 
 ### How a picture reaches the screen
 
-The compositor writes its picture in Qualcomm's bandwidth compression format (UBWC), and the display controller reads that format directly, with no decompression or copy in between. Of the extended-range formats that HDR and wide-gamut layers use, those with no direct counterpart on Adreno are drawn by the driver in a private half-precision copy and written back.
+The compositor writes its picture in Qualcomm's bandwidth compression format (UBWC), and the display controller reads that format directly, with no decompression or copy in between. That picture has ten bits a colour although macOS asks for eight: translucent layers are blended in ten, and the display controller dithers the result to what the panel takes, so soft gradients band far less. Of the extended-range formats that HDR and wide-gamut layers use, those with no direct counterpart on Adreno are drawn by the driver in a private half-precision copy and written back.
 
 ### OpenGL and OpenCL
 
