@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <utility>
 #include <vector>
@@ -49,22 +50,33 @@ protected:
 
 /* Physical memory: no two pages handed out are neighbours, unless asked for. */
 class Ram {
+    mutable std::mutex lock_;
     std::map<uint64_t,uint8_t *> pages_;
     uint64_t next_=UINT64_C(0x980000000);
 public:
     uint64_t take(uint8_t *host,bool neighbour)
     {
+        std::lock_guard<std::mutex> held(lock_);
         next_+=neighbour?Page:2*Page;
         pages_[next_]=host;
         return next_;
     }
-    void give(uint64_t physical) {pages_.erase(physical);}
+    void give(uint64_t physical)
+    {
+        std::lock_guard<std::mutex> held(lock_);
+        pages_.erase(physical);
+    }
     uint8_t *at(uint64_t physical) const
     {
+        std::lock_guard<std::mutex> held(lock_);
         const auto page=pages_.find(physical&~uint64_t(Page-1));
         return page==pages_.end()?nullptr:page->second+physical%Page;
     }
-    size_t resident() const {return pages_.size();}
+    size_t resident() const
+    {
+        std::lock_guard<std::mutex> held(lock_);
+        return pages_.size();
+    }
 };
 inline Ram ram;
 
@@ -75,7 +87,7 @@ struct Pages {
     std::vector<uint64_t> physical;
     unsigned wired=0;
     bool read_only=false,contiguous=false,refused=false;   /* refused: nobody can wire them */
-    std::function<void()> unwired;                     /* once, right after the last holder let go */
+    std::function<void()> wiring,unwired;              /* once, before prepare() wires or after the last holder let go */
     IOOptionBits purge=kIOMemoryPurgeableNonVolatile;
     explicit Pages(size_t size):bytes(static_cast<uint8_t *>(std::aligned_alloc(Page,size))),physical(size/Page)
     {
@@ -125,6 +137,7 @@ public:
     {
         if(pages->refused)return kIOReturnNoMemory;
         if(pages->read_only && (d?d:direction_)!=kIODirectionOut)return kIOReturnNotWritable;
+        if(pages->wiring)std::exchange(pages->wiring,nullptr)();
         ++pages->wired;
         pages->populate();
         return kIOReturnSuccess;

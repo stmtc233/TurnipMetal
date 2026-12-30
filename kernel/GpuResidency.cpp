@@ -252,33 +252,63 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
     if(status)GpuCallEnter(sweeper_);
     return status;
 }
-/* worker_ is their thread: wiring a large surface takes milliseconds, most of them for zeroing its pages. */
+/* workers_ are their threads: wiring a large surface takes milliseconds, most of them for zeroing its pages.
+ * workers_[GpuRings::Desktop] serves the render server exclusively; slots 1..GpuRings::Count-1 reuse the ring split and take
+ * for_render_server surfaces first before application surfaces. */
 void GpuDevice::askLocked(GpuSurface *s,bool render_server)
 {
     if(s->pages==GpuSurfacePages::Wired)return;
+    const bool promote=render_server && !s->for_render_server;
     s->for_render_server|=render_server;
-    if(s->pages!=GpuSurfacePages::Cold)return;
+    if(s->pages!=GpuSurfacePages::Cold) {
+        if(promote && s->pages==GpuSurfacePages::Asked)GpuCallEnter(workers_[GpuRings::Desktop]);
+        return;
+    }
     s->pages=GpuSurfacePages::Asked;++s->jobs;
     s->asked=GpuNow();
     s->next_asked=nullptr;
     *asked_last_=s;asked_last_=&s->next_asked;
-    GpuCallEnter(worker_);
+    if(s->for_render_server)GpuCallEnter(workers_[GpuRings::Desktop]);
+    else for(unsigned i=1;i<GpuRings::Count;++i)if(!(worker_busy_&(1u<<i))) {
+        worker_busy_|=1u<<i;
+        GpuCallEnter(workers_[i]);
+        break;
+    }
 }
-void GpuDevice::work()
+void GpuDevice::work(unsigned slot)
 {
+    const bool desktop_only=slot==GpuRings::Desktop;
     for(;;) {
         GpuSurface *s;
         bool render_server;
         {
             GpuHeld held(lock_);
-            if(!(s=asked_))break;
-            if(!(asked_=s->next_asked))asked_last_=&asked_;
+            GpuSurface **pick=nullptr;
+            for(GpuSurface **at=&asked_;*at;at=&(*at)->next_asked) {
+                if((*at)->for_render_server) {pick=at;break;}
+                if(!desktop_only && !pick)pick=at;
+            }
+            if(!pick) {
+                if(slot)worker_busy_&=~(1u<<slot);
+                break;
+            }
+            s=*pick;
+            if(!(*pick=s->next_asked))asked_last_=pick;
+            s->pages=GpuSurfacePages::Wiring;
             render_server=s->for_render_server;
         }
         IOReturn status=charge(s->memory.bytes(),render_server);
-        if(!status && (status=pin(s)))refund(s->memory.bytes());
-        {
+        bool retry_reserve=status && !render_server;
+        for(;;) {
+            if(!status && (status=pin(s)))refund(s->memory.bytes());
             GpuHeld held(lock_);
+            if(retry_reserve && s->for_render_server && s->memory.bytes()<=config_.info.budget_bytes &&
+                wired_<=config_.info.budget_bytes-s->memory.bytes()) {
+                wired_+=s->memory.bytes();
+                status=kIOReturnSuccess;
+                retry_reserve=false;
+                continue;
+            }
             s->pages=status?GpuSurfacePages::Cold:GpuSurfacePages::Wired;
             s->for_render_server=false;
             if(!status)surface_bytes_+=s->memory.bytes();
@@ -297,6 +327,7 @@ void GpuDevice::work()
             const auto took=uint32_t(GpuAbsToNs(GpuNow()-s->asked)/1000);
             if(arrivals_.add(took))arrivals_.longest=took;
             if(!--s->jobs)s->idle_since=ticks_;
+            break;
         }
         drive();
     }

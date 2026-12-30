@@ -9,8 +9,12 @@ IOReturn GpuDevice::start(const GpuDeviceConfig &config)
 {
     config_=config;
     if(!pages_.init() || !lock_.init() || !scheduler_.init(config.rings) || !(sweeper_=GpuCallAllocate(sweepCall,this)) ||
-        !(worker_=GpuCallAllocate(workCall,this)) || !(binder_=GpuCallAllocate(bindCall,this)))
+        !(binder_=GpuCallAllocate(bindCall,this)))
         return kIOReturnNoMemory;
+    for(unsigned i=0;i<GpuRings::Count;++i) {
+        worker_args_[i]={this,i};
+        if(!(workers_[i]=GpuCallAllocate(workCall,&worker_args_[i])))return kIOReturnNoMemory;
+    }
     __atomic_store_n(&started_,true,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
@@ -443,7 +447,7 @@ IOReturn GpuDevice::submit(GpuConnection *c,const void *input,size_t bytes,uint6
     const uint64_t marked=GpuNow();
     /* The caller goes on with its next frame while a surface's pages come or the GPU wakes. */
     if(config_.power.awake(config_.power.context))drive();
-    else GpuCallEnter(worker_);
+    else GpuCallEnter(workers_[GpuRings::Desktop]);
     const uint64_t done=GpuNow();
     const auto us=[](uint64_t ticks) {return uint32_t(GpuAbsToNs(ticks)/1000);};
     if(const uint32_t took=us(done-began);submits_.add(took)) {
@@ -478,7 +482,7 @@ IOReturn GpuDevice::bind(GpuConnection *c,const void *input,size_t bytes,uint64_
     if(status) {deleteJob(job);return status;}
     mark(marked);
     if(config_.power.awake(config_.power.context))drive();
-    else GpuCallEnter(worker_);
+    else GpuCallEnter(workers_[GpuRings::Desktop]);
     return kIOReturnSuccess;
 }
 void GpuDevice::drive()

@@ -50,14 +50,14 @@ struct GpuBuffer {
     /* What a sparse one costs: its tables and bound, eight bytes a page each. */
     static uint64_t sparseBytes(uint64_t bytes) {return (bytes/256+GpuPageSize-1)&~uint64_t(GpuPageSize-1);}
 };
-/* Cold, Asked (soon wired, by GpuDevice::work), Wired, Leaving (the sweeper unwires them). */
-enum class GpuSurfacePages : uint8_t {Cold,Asked,Wired,Leaving};
+/* Cold, Asked (in asked_), Wiring (popped by GpuDevice::work), Wired, Leaving (the sweeper unwires them). */
+enum class GpuSurfacePages : uint8_t {Cold,Asked,Wiring,Wired,Leaving};
 struct GpuSurface {
     void *surface=nullptr;
     GpuMemory memory;
     GpuRange range;
     void *watch=nullptr;
-    uint32_t handles=0,jobs=0;                         /* unfinished jobs that name it, and one while its pages are Asked or Leaving */
+    uint32_t handles=0,jobs=0;                         /* unfinished jobs that name it, and one while its pages are Asked, Wiring or Leaving */
     GpuSurfacePages pages=GpuSurfacePages::Cold;
     bool for_render_server=false;                      /* it asked for them, too */
     uint32_t idle_since=0;                             /* the tick its last job ended in */
@@ -161,7 +161,11 @@ private:
      * and the space's. */
     GpuMutex pages_,lock_;
     GpuScheduler scheduler_;
-    GpuCall *sweeper_=nullptr,*worker_=nullptr,*binder_=nullptr;
+    struct Worker {GpuDevice *device;unsigned slot;};
+    GpuCall *sweeper_=nullptr,*workers_[GpuRings::Count]={},*binder_=nullptr;
+    Worker worker_args_[GpuRings::Count]={};
+    uint32_t worker_busy_=0;
+    static_assert(GpuRings::Count<=32,"worker_busy_ fits all slots");
     GpuConnection *connections_=nullptr;
     GpuSurface *surfaces_=nullptr;
     GpuSurface *asked_=nullptr,**asked_last_=&asked_;  /* in the order they were asked for */
@@ -216,14 +220,14 @@ private:
     void letGoLocked(GpuJob *);
     void retireLocked(GpuJob *);
     void drive();
-    void work();
+    void work(unsigned slot);
     void rebind();
     bool giveBack();
     void sweep();
     void probe();
     IOReturn waitMoment(const GpuMoment &,uint64_t deadline,GpuRun *run);
     static void sweepCall(void *self,void *);
-    static void workCall(void *self,void *) {static_cast<GpuDevice *>(self)->work();}
+    static void workCall(void *arg,void *) {auto *w=static_cast<Worker *>(arg);w->device->work(w->slot);}
     static void bindCall(void *self,void *) {static_cast<GpuDevice *>(self)->rebind();}
     /* deadline: mach_absolute_time, UINT64_MAX for none. ready() is looked at once the thread is counted and about to sleep, so a wake in
      * between is not lost. Aborted when *closed or the GPU is gone. Signals end only a program's own waits, those with closed: nobody

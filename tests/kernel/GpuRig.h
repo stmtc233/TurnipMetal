@@ -11,15 +11,22 @@ IOReturn GpuCacheMaintain(void *,size_t,GpuCacheOperation) {return kIOReturnSucc
 IOReturn GpuCacheSetWriteCombined(const GpuSpan *,size_t,bool) {return kIOReturnSuccess;}
 
 class Rig : public Machine {
+    mutable std::mutex power_lock_;
     static Rig *self(void *context) {return static_cast<Rig *>(context);}
     static IOReturn acquire(void *c)
     {
         Rig *r=self(c);
+        std::lock_guard<std::mutex> held(r->power_lock_);
         if(r->down)return kIOReturnNotResponding;
         r->asleep=false;++r->holders;
         return kIOReturnSuccess;
     }
-    static void releasePower(void *c) {--self(c)->holders;}
+    static void releasePower(void *c)
+    {
+        Rig *r=self(c);
+        std::lock_guard<std::mutex> held(r->power_lock_);
+        --r->holders;
+    }
     static bool look(void *task,uint32_t id,void **surface,IOMemoryDescriptor **memory,uint64_t *offset,uint64_t *bytes)
     {
         const auto found=surfaces().find(id);
@@ -48,6 +55,8 @@ public:
     unsigned placed=0;                                 /* times the governor heard of work */
     std::vector<std::string> lines;
     static std::map<uint32_t,std::unique_ptr<IOSurface>> &surfaces() {static std::map<uint32_t,std::unique_ptr<IOSurface>> all;return all;}
+    bool isAsleep() const {std::lock_guard<std::mutex> held(power_lock_);return asleep;}
+    void setAsleep(bool v) {std::lock_guard<std::mutex> held(power_lock_);asleep=v;}
     static Rig *&current() {static Rig *rig;return rig;}
 
     explicit Rig(uint64_t budget=UINT64_C(1)<<30,uint64_t reserve=0)
@@ -58,9 +67,12 @@ public:
         GpuDeviceConfig config{};
         config.rings=&rings;config.space=&space;config.output_bits=36;config.render_reserve=reserve;
         config.info.budget_bytes=budget;config.info.max_bo_bytes=GpuMemoryMaxBytes;config.info.chip_id=0x44050001;
-        config.power={this,acquire,releasePower,[](void *c) {return !self(c)->asleep;},[](void *c) {++self(c)->placed;},
-            [](void *c) {return self(c)->polled;},[](void *c) {++self(c)->ring_failures;},
-            [](const char *line) {current()->lines.push_back(line);}};
+        config.power={this,acquire,releasePower,
+            [](void *c) {Rig *r=self(c);std::lock_guard<std::mutex> held(r->power_lock_);return !r->asleep;},
+            [](void *c) {Rig *r=self(c);std::lock_guard<std::mutex> held(r->power_lock_);++r->placed;},
+            [](void *c) {return self(c)->polled;},
+            [](void *c) {Rig *r=self(c);std::lock_guard<std::mutex> held(r->power_lock_);++r->ring_failures;},
+            [](const char *line) {Rig *r=current();std::lock_guard<std::mutex> held(r->power_lock_);r->lines.push_back(line);}};
         config.services={look,nullptr,nullptr,nullptr,map,[](IOMemoryMap *m) {delete m;},
             [](void *page) {std::free(page);++current()->pages_done;}};
         GpuSurfaceCachesStart(&device,this,&config.services);

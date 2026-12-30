@@ -2,7 +2,9 @@
 /* What a program may rely on (gpu_abi.h), against a modelled GPU: the one in the GpuMachine.h of the include path. */
 #include "GpuRig.h"
 #include <atomic>
+#include <condition_variable>
 #include <list>
+#include <mutex>
 #include <thread>
 
 using Tags=std::vector<uint32_t>;
@@ -237,6 +239,176 @@ static void surfacePages()
     a.quit();
     rig.run();
     CHECK(rig.ran.back()==6 && !pages.wired && !Rig::surfaces()[7]->references);
+}
+
+/* The render server's surfaces wire ahead of queued application surfaces, on their own worker, while app workers run in parallel. */
+static void surfaceWorkerPriority()
+{
+    const uint64_t two=UINT64_C(2)<<20;
+    /* Direct priority: desktop surface queued after app surface wins a 1-surface budget. */
+    {
+        Rig rig(two);
+        Client app(rig,"app"),server(rig,"server",true);
+        const Pages &p1=*Rig::surface(1,two,{&app.task})->memory->pages;
+        const Pages &p2=*Rig::surface(2,two,{&server.task})->memory->pages;
+        app.import(1);
+        server.import(2);
+        rig.settle();
+        CHECK(p2.wired==1 && !p1.wired);
+    }
+    /* Promotion under budget: app queues s1 then s2; server imports s2, promoting it ahead of s1. */
+    {
+        Rig rig(two);
+        Client app(rig,"app"),server(rig,"server",true);
+        const Pages &p1=*Rig::surface(1,two,{&app.task})->memory->pages;
+        const Pages &p2=*Rig::surface(2,two,{&app.task,&server.task})->memory->pages;
+        app.import(1);
+        app.import(2);
+        server.import(2);
+        rig.settle();
+        CHECK(p2.wired==1 && !p1.wired);
+    }
+    /* Parallel app wiring and desktop worker isolation: both direct dispatch (promote=false) and promotion wake (promote=true) run in
+     * separate fresh Rigs so neither can piggyback on an earlier desktop worker loop. */
+    constexpr unsigned app_slots=GpuRings::Count-1;
+    for(const bool promote:{false,true}) {
+        Rig rig;
+        Client app(rig,"app"),server(rig,"server",true);
+        std::mutex m;
+        std::condition_variable cv;
+        unsigned entered=0;
+        bool desktop_entered=false,release=false;
+        Pages *ps[app_slots+1]={};
+        for(unsigned i=0;i<app_slots;++i) {
+            ps[i]=Rig::surface(i+1,4*Page,{&app.task})->memory->pages.get();
+            ps[i]->wiring=[&] {
+                std::unique_lock<std::mutex> held(m);
+                ++entered;
+                cv.notify_all();
+                cv.wait_for(held,std::chrono::milliseconds(5000),[&] {return release;});
+            };
+        }
+        ps[app_slots]=Rig::surface(app_slots+1,4*Page,{&app.task,&server.task})->memory->pages.get();
+        ps[app_slots]->wiring=[&] {
+            std::lock_guard<std::mutex> held(m);
+            desktop_entered=true;
+            cv.notify_all();
+        };
+        GpuBoCreated handles[app_slots+1]={};
+        HostManualCalls(false);
+        for(unsigned i=0;i<app_slots;++i)handles[i]=app.import(i+1);
+        bool all_parallel=false,desktop_ok=false;
+        {
+            std::unique_lock<std::mutex> held(m);
+            all_parallel=cv.wait_for(held,std::chrono::milliseconds(500),[&] {return entered==app_slots;});
+        }
+        if(all_parallel) {
+            if(promote)app.import(app_slots+1);
+            handles[app_slots]=server.import(app_slots+1);
+            std::unique_lock<std::mutex> held(m);
+            desktop_ok=cv.wait_for(held,std::chrono::milliseconds(500),[&] {return desktop_entered;});
+        }
+        {
+            std::lock_guard<std::mutex> held(m);
+            release=true;
+        }
+        cv.notify_all();
+        const bool idle=HostCallsIdle(2000);
+        HostManualCalls(true);
+        CHECK(all_parallel && desktop_ok && idle);
+        for(unsigned i=0;i<=app_slots;++i)CHECK(ps[i]->wired==1);
+        const auto aq=app.queue(),sq=server.queue();
+        for(unsigned i=0;i<app_slots;++i)app.submit(aq.handle,{{app.ib(i+1)},{{handles[i].handle,GpuSurfaceWrite,0}}});
+        server.submit(sq.handle,{{server.ib(app_slots+1)},{{handles[app_slots].handle,GpuSurfaceWrite,0}}});
+        rig.run();
+        CHECK(rig.ran.size()==app_slots+1 && rig.faults.empty());
+    }
+    /* Unpromoted 4th app surface: desktop worker waking for a sleeping GPU must leave it alone (desktop_only), and releasing the
+     * 3 busy app workers must still drain it without any fallback enter. */
+    {
+        Rig rig;
+        Client app(rig,"app");
+        std::mutex m;
+        std::condition_variable cv;
+        unsigned entered=0;
+        bool app_extra_entered=false,release=false;
+        Pages *ps[app_slots+1]={};
+        for(unsigned i=0;i<app_slots;++i) {
+            ps[i]=Rig::surface(i+1,4*Page,{&app.task})->memory->pages.get();
+            ps[i]->wiring=[&] {
+                std::unique_lock<std::mutex> held(m);
+                ++entered;
+                cv.notify_all();
+                cv.wait_for(held,std::chrono::milliseconds(5000),[&] {return release;});
+            };
+        }
+        ps[app_slots]=Rig::surface(app_slots+1,4*Page,{&app.task})->memory->pages.get();
+        ps[app_slots]->wiring=[&] {
+            std::lock_guard<std::mutex> held(m);
+            app_extra_entered=true;
+            cv.notify_all();
+        };
+        const auto aq=app.queue();
+        GpuBoCreated handles[app_slots+1]={};
+        HostManualCalls(false);
+        for(unsigned i=0;i<app_slots;++i)handles[i]=app.import(i+1);
+        bool all_parallel=false;
+        {
+            std::unique_lock<std::mutex> held(m);
+            all_parallel=cv.wait_for(held,std::chrono::milliseconds(500),[&] {return entered==app_slots;});
+        }
+        bool woke=false,desktop_skipped_app=false;
+        if(all_parallel) {
+            handles[app_slots]=app.import(app_slots+1);
+            rig.setAsleep(true);
+            app.submit(aq.handle,{{app.ib(app_slots+2)}});
+            const auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(500);
+            while(rig.isAsleep() && std::chrono::steady_clock::now()<until)std::this_thread::yield();
+            woke=!rig.isAsleep();
+            std::lock_guard<std::mutex> held(m);
+            desktop_skipped_app=!app_extra_entered;
+        }
+        {
+            std::lock_guard<std::mutex> held(m);
+            release=true;
+        }
+        cv.notify_all();
+        const bool idle=HostCallsIdle(2000);
+        HostManualCalls(true);
+        CHECK(all_parallel && woke && desktop_skipped_app && idle);
+        for(unsigned i=0;i<=app_slots;++i)CHECK(ps[i]->wired==1);
+        for(unsigned i=0;i<app_slots+1;++i)app.submit(aq.handle,{{app.ib(i+1)},{{handles[i].handle,GpuSurfaceWrite,0}}});
+        rig.run();
+        CHECK(rig.ran.size()==app_slots+2 && rig.faults.empty());
+    }
+    /* Post-pop promotion during Wiring: under HostManualCalls(true), p_trigger.wiring closes h0 (marking s0 for sweep without running
+     * sweeper_ yet) and queues s1 (size two). On workers_[1]'s next loop iteration it pops s1 into Wiring, fails charge(two, false) due to
+     * render_reserve, calls sweep() -> p0.unwired -> server.import(2) synchronously while s1 is Wiring, then reserves budget atomically
+     * under lock_ and wires s1 on the first pin() attempt. */
+    {
+        Rig rig(two+2*Page,two);
+        Client app(rig,"app"),server(rig,"server",true);
+        Pages &p0=*Rig::surface(1,Page,{&app.task})->memory->pages;
+        Pages &p1=*Rig::surface(2,two,{&app.task,&server.task})->memory->pages;
+        Pages &p_trigger=*Rig::surface(3,Page,{&app.task})->memory->pages;
+        const auto h0=app.import(1);
+        rig.settle();
+        CHECK(p0.wired==1);
+        GpuBoCreated s1_server{};
+        bool promoted=false;
+        p0.unwired=[&] {s1_server=server.import(2);promoted=true;};
+        p_trigger.wiring=[&] {
+            CHECK(!rig.device.closeHandle(app.c,h0.handle));
+            app.import(2);
+        };
+        app.import(3);
+        rig.settle();
+        CHECK(promoted && !p0.wired && p_trigger.wired==1 && p1.wired==1 && s1_server.handle);
+        const auto sq=server.queue();
+        server.submit(sq.handle,{{server.ib(1)},{{s1_server.handle,GpuSurfaceWrite,0}}});
+        rig.run();
+        CHECK(rig.ran==Tags{1} && rig.faults.empty());
+    }
 }
 
 static void order()
@@ -1085,7 +1257,7 @@ static void clocks()
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
+    memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();surfaceWorkerPriority();
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
     HostShutdown();
