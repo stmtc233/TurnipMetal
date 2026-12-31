@@ -141,12 +141,14 @@ void GpuMemory::unwire()
     else buffer_->complete(kIODirectionNone);
 }
 
-GpuPurge GpuMemory::purge(GpuPurge state)
+IOReturn GpuMemory::purge(GpuPurge state,GpuPurge *before)
 {
-    IOOptionBits before=kIOMemoryPurgeableNonVolatile;
-    shared_->setPurgeable(state==GpuPurge::Keep?kIOMemoryPurgeableNonVolatile:state==GpuPurge::Volatile?kIOMemoryPurgeableVolatile:
-        kIOMemoryPurgeableEmpty,&before);
-    return before==kIOMemoryPurgeableEmpty?GpuPurge::Empty:before==kIOMemoryPurgeableVolatile?GpuPurge::Volatile:GpuPurge::Keep;
+    IOOptionBits prev=kIOMemoryPurgeableNonVolatile;
+    const IOReturn status=shared_->setPurgeable(state==GpuPurge::Keep?kIOMemoryPurgeableNonVolatile:state==GpuPurge::Volatile?kIOMemoryPurgeableVolatile:
+        kIOMemoryPurgeableEmpty,&prev);
+    if(!status && before)
+        *before=prev==kIOMemoryPurgeableEmpty?GpuPurge::Empty:prev==kIOMemoryPurgeableVolatile?GpuPurge::Volatile:GpuPurge::Keep;
+    return status;
 }
 
 void GpuMemory::settlePurge()

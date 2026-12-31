@@ -56,6 +56,17 @@ IOReturn GpuScheduler::emit(GpuJob *job,unsigned on)
     return kIOReturnSuccess;
 }
 
+bool GpuScheduler::ready() const
+{
+    if(halted_)return false;
+    if(const_cast<GpuScheduler *>(this)->nextBind())return true;
+    for(GpuJob *job=pending_.first;job;job=job->next) {
+        const unsigned ring=ringFor(job);
+        if(ring!=NotYet && (ring!=FreeRing || freeRing()!=NotYet))return true;
+    }
+    return false;
+}
+
 IOReturn GpuScheduler::place(bool *placed)
 {
     *placed=false;

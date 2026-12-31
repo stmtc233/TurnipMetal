@@ -38,7 +38,7 @@ struct GpuBuffer {
     IOMemoryMap *cpu=nullptr;
     bool made=false;                                   /* the driver's pages, not a task's */
     GpuPurge wanted=GpuPurge::Keep,applied=GpuPurge::Keep;
-    bool closed=false;
+    bool closed=false,busy=false,purge_failed=false;
     uint64_t since=0;                                  /* its connection's jobs up to this one came before it and cannot reach it */
     GpuBuffer *next=nullptr,**idle_at=nullptr;         /* idle_at: what points here on the idle list it is on */
     /* Under pages_. A sparse buffer has no memory of its own: bound says of each page whose it is, or null. bindings counts the pages of
@@ -152,7 +152,7 @@ public:
     void surfacePurgeable(const void *watch,bool purgeable);
 
     /* The fence interrupt. */
-    void completed() {if(started_)scheduler_.complete();}
+    void completed() {if(started())scheduler_.complete();}
     /* Soon after it, on a thread: references go, waiting jobs get their turn. */
     void retired();
     /* About once a second, whether the GPU sleeps or not: when the system is short of memory, surfaces nothing used since the last tick give
@@ -193,7 +193,7 @@ private:
     uint64_t surface_promoted_=0;
     uint32_t longest_[3]={};                           /* the longest submission's parts, us: its place in the line, the marks, the ring */
     uint32_t next_id_=1,ticks_=0,probed_=0,faults_=0;
-    uint64_t wired_=0,surface_bytes_=0;                /* all pages the GPU holds, and the surfaces' part */
+    uint64_t wired_=0,surface_bytes_=0,reclaiming_=0; /* all pages the GPU holds, surfaces' part, and off-pages_ teardown in flight */
     uint64_t clock_zero_=0,clock_at_=0;                /* GpuPage::clock_zero, and when it was found */
     uint64_t clock_span_=0;                            /* between the last two pairs */
     int64_t clock_drift_=0;                            /* what the last pair changed */
@@ -202,6 +202,8 @@ private:
 
     GpuConnection *buried_=nullptr;                    /* unreferenced, to be freed outside lock_ */
 
+    bool started() const {return __atomic_load_n(&started_,__ATOMIC_ACQUIRE);}
+    uint32_t ticks() const {return __atomic_load_n(&ticks_,__ATOMIC_RELAXED);}
     /* Suffix Locked: under lock_. */
     void dropLocked(GpuConnection *);
     void bury();
@@ -219,6 +221,7 @@ private:
     void unback(GpuBuffer *);
     IOReturn hollow(GpuBuffer *,uint64_t bytes,uint64_t kept);
     void assign(GpuBuffer *sparse,const GpuBindRange &,GpuBuffer *memory);
+    void detachSparse(GpuBuffer *);
     void destroy(GpuBuffer *);
     IOReturn importSurface(GpuConnection *,void *task,uint32_t id,GpuBoCreated *);
     GpuSurface *surfaceLocked(const void *surface) const;   /* by its IOSurface or its watch, or null */

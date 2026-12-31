@@ -52,6 +52,8 @@ public:
     bool init(GpuRings *);
     void add(GpuJob *job) {(job->ranges?binds_:pending_).add(job);}
     bool pending() const {return __atomic_load_n(&pending_.first,__ATOMIC_RELAXED) || __atomic_load_n(&binds_.first,__ATOMIC_RELAXED);}
+    /* Under GpuDevice::lock_: true when at least one pending job or bind can run now. */
+    bool ready() const;
     /* Puts every job that can run on its ring; placed: whether there was one. The GPU is held awake. */
     IOReturn place(bool *placed);
     /* Jobs with ranges are done by the caller, once everything before them is: whether there is one, its taking, and its end. */

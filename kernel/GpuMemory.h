@@ -50,8 +50,8 @@ public:
     IOReturn import(IOMemoryDescriptor *,size_t offset,size_t bytes,unsigned bits);
     IOReturn wire();
     void unwire();
-    /* The state the pages were in. Volatile and Empty need them unwired. */
-    GpuPurge purge(GpuPurge);
+    /* Returns kIOReturnSuccess on success; *before (when non-null) receives the state the pages were in. Volatile and Empty need them unwired. */
+    IOReturn purge(GpuPurge,GpuPurge *before=nullptr);
     /* Once unwired: pages the owner emptied while they were wired were kept until now. */
     void settlePurge();
     void release();

@@ -149,7 +149,9 @@ void GpuDevice::dropViewLocked(GpuView *view)
 void GpuDevice::dropHandleLocked(GpuConnection *c,GpuHandleEntry &e)
 {
     const GpuHandleEntry::Kind kind=e.kind;
-    if(kind==GpuHandleEntry::Buffer) {e.buffer->closed=true;whenIdleLocked(e.buffer,c->last);}
+    if(kind==GpuHandleEntry::Buffer) {
+        if(!e.buffer->closed) {e.buffer->closed=true;whenIdleLocked(e.buffer,c->last);}
+    }
     if(kind==GpuHandleEntry::Surface)--e.surface->handles;
     if(kind==GpuHandleEntry::Queue || kind==GpuHandleEntry::Event) {
         GpuTimeline *t=e.timeline;
@@ -328,7 +330,8 @@ IOReturn GpuDevice::resolveLocked(GpuConnection *c,GpuJob *job,const GpuBind &re
     if(const IOReturn status=queueLocked(c,job,request.queue))return status;
     const GpuHandleEntry *sparse=entryLocked(c,request.bo,1u<<GpuHandleEntry::Buffer),
         *memory=request.memory?entryLocked(c,request.memory,1u<<GpuHandleEntry::Buffer):nullptr;
-    if(!sparse || !sparse->buffer->bound || (request.memory && (!memory || !memory->buffer->made || memory->buffer->wanted!=GpuPurge::Keep)) ||
+    if(!sparse || !sparse->buffer->bound || (request.memory && (!memory || !memory->buffer->made ||
+        memory->buffer->wanted!=GpuPurge::Keep || memory->buffer->applied!=GpuPurge::Keep || memory->buffer->busy)) ||
         !pointsLocked(c,job,at))return kIOReturnBadArgument;
     at+=(size_t(request.waits)+request.signals)*sizeof(GpuPoint);
     const auto fits=[](uint32_t page,uint32_t pages,uint64_t bytes) {return (uint64_t(page)+pages)*GpuPageSize<=bytes;};
@@ -499,6 +502,10 @@ IOReturn GpuDevice::bind(GpuConnection *c,const void *input,size_t bytes,uint64_
 void GpuDevice::drive()
 {
     if(!scheduler_.pending())return;
+    {
+        GpuHeld held(lock_);
+        if(!scheduler_.running() && !scheduler_.ready())return;
+    }
     const GpuPower &power=config_.power;
     if(power.acquire(power.context))return;      /* whatever ends that calls retired() */
     IOReturn status;
@@ -526,7 +533,7 @@ void GpuDevice::retireLocked(GpuJob *job)
 }
 void GpuDevice::retired()
 {
-    if(!started_)return;
+    if(!started())return;
     scheduler_.complete();
     bool work=false;
     for(GpuJob *done=scheduler_.takeDone();done;) {
@@ -547,7 +554,7 @@ void GpuDevice::retired()
 
 void GpuDevice::halt(bool halted)
 {
-    if(!started_)return;
+    if(!started())return;
     GpuHeld held(lock_);
     if(halted)config_.rings->stop();
     scheduler_.halt(halted);
@@ -555,7 +562,7 @@ void GpuDevice::halt(bool halted)
 uint32_t GpuDevice::rewind(bool blame,uint32_t *replayed)
 {
     *replayed=0;
-    if(!started_)return 0;
+    if(!started())return 0;
     GpuJob *marked;
     {
         GpuHeld held(lock_);
@@ -582,7 +589,7 @@ uint32_t GpuDevice::rewind(bool blame,uint32_t *replayed)
 void GpuDevice::lose()
 {
     __atomic_store_n(&lost_,true,__ATOMIC_RELEASE);
-    if(!started_)return;
+    if(!started())return;
     config_.power.log("DEVICE LOST: no recovery brought the GPU back; every program's waits end");
     GpuHeld held(lock_);
     for(GpuConnection *c=connections_;c;c=c->next) {
@@ -593,7 +600,7 @@ void GpuDevice::lose()
 }
 void GpuDevice::faulted(uint64_t iova)
 {
-    if(!started_)return;
+    if(!started())return;
     const uint32_t owner=config_.space->ownerAt(iova);
     GpuHeld held(lock_);
     uint32_t mark=1;
@@ -611,7 +618,7 @@ void GpuDevice::faulted(uint64_t iova)
 }
 void GpuDevice::setClock(uint64_t gpu,uint64_t cpu)
 {
-    if(!started_)return;
+    if(!started())return;
     GpuHeld held(lock_);
     const uint64_t zero=cpu-GpuNsToAbs(GpuTicksToNs(gpu));
     if(clocks_++) {clock_drift_=int64_t(zero-clock_zero_);clock_span_=cpu-clock_at_;}
@@ -627,7 +634,7 @@ size_t GpuDevice::describe(char *out,size_t size)
         if(n>0)used+=size_t(n)<size-used?size_t(n):size-used-1;
     };
     out[0]=0;
-    if(!started_)return 0;
+    if(!started())return 0;
     GpuHeld held(lock_);
     unsigned surfaces=0,wired=0;
     for(const GpuSurface *s=surfaces_;s;s=s->next) {++surfaces;wired+=s->pages==GpuSurfacePages::Wired;}
