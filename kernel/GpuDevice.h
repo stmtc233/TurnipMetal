@@ -52,19 +52,19 @@ struct GpuBuffer {
     /* What a sparse one costs: its tables and bound, eight bytes a page each. */
     static uint64_t sparseBytes(uint64_t bytes) {return (bytes/256+GpuPageSize-1)&~uint64_t(GpuPageSize-1);}
 };
-/* Cold, Asked (soon wired, by GpuDevice::work), Wired, Leaving (the sweeper unwires them). */
-enum class GpuSurfacePages : uint8_t {Cold,Asked,Wired,Leaving};
+/* Cold, Asked (queued for GpuDevice::work), Wiring (in GpuDevice::pin), Wired, Leaving (the sweeper unwires them). */
+enum class GpuSurfacePages : uint8_t {Cold,Asked,Wiring,Wired,Leaving};
 struct GpuSurface {
     void *surface=nullptr;
     GpuMemory memory;
     GpuRange range;
     void *watch=nullptr;
-    uint32_t handles=0,jobs=0;                         /* unfinished jobs that name it, and one while its pages are Asked or Leaving */
+    uint32_t handles=0,jobs=0;                         /* unfinished jobs that name it, and one while its pages are Asked, Wiring or Leaving */
     GpuSurfacePages pages=GpuSurfacePages::Cold;
     bool for_render_server=false;                      /* it asked for them, too */
     bool purgeable=false;                              /* its owner can do without what is in it */
     uint32_t idle_since=0;                             /* the tick its last job ended in */
-    uint64_t asked=0;                                  /* when its pages were asked for */
+    uint64_t asked=0,promoted_at=0;                    /* when its pages were asked for, and when promoted to render server */
     GpuSurface *next_listed=nullptr,**listed_at=nullptr;   /* listed_at: what points here on the GpuSurfaceList it is on */
     GpuMoment written;                                 /* the newest write in the line, by any process */
     GpuSurface *next=nullptr;
@@ -119,6 +119,7 @@ struct GpuConnection {
 
 class GpuDevice final {
 public:
+    enum : unsigned {WorkerCount=4,DesktopWorkers=1};
     IOReturn start(const GpuDeviceConfig &);
 
     /* page: GpuPageBytes of zeroed kernel memory, page_owner's until page_done. */
@@ -179,12 +180,17 @@ private:
      * and the space's. */
     GpuMutex pages_,lock_;
     GpuScheduler scheduler_;
-    GpuCall *sweeper_=nullptr,*worker_=nullptr,*binder_=nullptr;
+    struct WorkerArg {GpuDevice *device;unsigned slot;};
+    GpuWorker sweeper_,workers_[WorkerCount];
+    WorkerArg worker_args_[WorkerCount]={};
+    GpuCall *binder_=nullptr;
     GpuConnection *connections_=nullptr;
     GpuSurface *surfaces_=nullptr;
     GpuSurfaceList asked_[2];                          /* whose pages are to be wired: programs' and, before them, the render server's */
     GpuSurfaceList idle_[2];                           /* wired ones no job names, the least recently used first; [true]: the purgeable ones */
     GpuTimes submits_,arrivals_;                       /* of a submission's call; from asking for a surface's pages until they are the GPU's */
+    GpuTimes desktop_queue_,app_queue_,surface_wire_,surface_map_;
+    uint64_t surface_promoted_=0;
     uint32_t longest_[3]={};                           /* the longest submission's parts, us: its place in the line, the marks, the ring */
     uint32_t next_id_=1,ticks_=0,probed_=0,faults_=0;
     uint64_t wired_=0,surface_bytes_=0;                /* all pages the GPU holds, and the surfaces' part */
@@ -217,9 +223,10 @@ private:
     IOReturn importSurface(GpuConnection *,void *task,uint32_t id,GpuBoCreated *);
     GpuSurface *surfaceLocked(const void *surface) const;   /* by its IOSurface or its watch, or null */
     void askLocked(GpuSurface *,bool render_server);
+    void wakeWorker(bool render_server);
     void useLocked(GpuSurface *);                      /* one more job names it */
     void leaveLocked(GpuSurface *);                    /* and one less */
-    IOReturn pin(GpuSurface *);
+    IOReturn pin(GpuSurface *,uint32_t *wire_us=nullptr,uint32_t *map_us=nullptr,bool *mapped=nullptr);
     void unpin(GpuSurface *);
     void destroy(GpuSurface *);
     static GpuJob *newJob(size_t ibs,size_t surfaces,size_t waits,size_t signals,size_t ranges=0);
@@ -237,14 +244,14 @@ private:
     void letGoLocked(GpuJob *);
     void retireLocked(GpuJob *);
     void drive();
-    void work();
+    void work(unsigned slot);
     void rebind();
     bool giveBack(bool needed);
     void sweep();
     void probe();
     IOReturn waitMoment(const GpuMoment &,uint64_t deadline,GpuRun *run);
     static void sweepCall(void *self,void *);
-    static void workCall(void *self,void *) {static_cast<GpuDevice *>(self)->work();}
+    static void workCall(void *self,void *) {auto *arg=static_cast<WorkerArg *>(self);arg->device->work(arg->slot);}
     static void bindCall(void *self,void *) {static_cast<GpuDevice *>(self)->rebind();}
     /* deadline: mach_absolute_time, UINT64_MAX for none. ready() is looked at once the thread is counted and about to sleep, so a wake in
      * between is not lost. Aborted when *closed or the GPU is gone. Signals end only a program's own waits, those with closed: nobody

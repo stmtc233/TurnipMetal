@@ -8,9 +8,23 @@ template<class T> static T read(const uint8_t *&at) {T v;memcpy(&v,at,sizeof v);
 IOReturn GpuDevice::start(const GpuDeviceConfig &config)
 {
     config_=config;
-    if(!pages_.init() || !lock_.init() || !scheduler_.init(config.rings) || !(sweeper_=GpuCallAllocate(sweepCall,this)) ||
-        !(worker_=GpuCallAllocate(workCall,this)) || !(binder_=GpuCallAllocate(bindCall,this)))
+    if(!pages_.init() || !lock_.init() || !scheduler_.init(config.rings))return kIOReturnNoMemory;
+    if(!(binder_=GpuCallAllocate(bindCall,this)))return kIOReturnNoMemory;
+    if(!sweeper_.start("Sm8750Gpu-sweep",sweepCall,this)) {
+        GpuCallFree(binder_);binder_=nullptr;
         return kIOReturnNoMemory;
+    }
+    for(unsigned i=0;i<WorkerCount;++i) {
+        char name[24];
+        snprintf(name,sizeof name,"Sm8750Gpu-work%u",i);
+        worker_args_[i]={this,i};
+        if(!workers_[i].start(name,workCall,&worker_args_[i])) {
+            for(unsigned j=i;j>0;--j)workers_[j-1].stop();
+            sweeper_.stop();
+            GpuCallFree(binder_);binder_=nullptr;
+            return kIOReturnNoMemory;
+        }
+    }
     __atomic_store_n(&started_,true,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
@@ -40,7 +54,7 @@ void GpuDevice::close(GpuConnection *c)
         c->slots.wake();
     }
     mark(marked);
-    GpuCallEnter(sweeper_);
+    sweeper_.wake();
     drive();
 }
 void GpuDevice::forget(GpuConnection *c)
@@ -159,7 +173,7 @@ IOReturn GpuDevice::closeHandle(GpuConnection *c,uint64_t handle)
         if(!e)return kIOReturnBadArgument;
         dropHandleLocked(c,*e);
     }
-    GpuCallEnter(sweeper_);
+    sweeper_.wake();
     return kIOReturnSuccess;
 }
 
@@ -444,7 +458,7 @@ IOReturn GpuDevice::submit(GpuConnection *c,const void *input,size_t bytes,uint6
     const uint64_t marked=GpuNow();
     /* The caller goes on with its next frame while a surface's pages come or the GPU wakes. */
     if(config_.power.awake(config_.power.context))drive();
-    else GpuCallEnter(worker_);
+    else workers_[0].wake();
     const uint64_t done=GpuNow();
     const auto us=[](uint64_t ticks) {return uint32_t(GpuAbsToNs(ticks)/1000);};
     if(const uint32_t took=us(done-began);submits_.add(took)) {
@@ -479,7 +493,7 @@ IOReturn GpuDevice::bind(GpuConnection *c,const void *input,size_t bytes,uint64_
     if(status) {deleteJob(job);return status;}
     mark(marked);
     if(config_.power.awake(config_.power.context))drive();
-    else GpuCallEnter(worker_);
+    else workers_[0].wake();
     return kIOReturnSuccess;
 }
 void GpuDevice::drive()
@@ -525,7 +539,7 @@ void GpuDevice::retired()
         }
     }
     drive();
-    if(work)GpuCallEnter(sweeper_);
+    if(work)sweeper_.wake();
     bury();
 }
 
@@ -633,6 +647,11 @@ size_t GpuDevice::describe(char *out,size_t size)
         static_cast<unsigned long long>(GpuAbsToNs(GpuNow()-clock_at_)/1000000),clock_drift_<0?"-":"",static_cast<unsigned long long>(drift),
         static_cast<unsigned long long>(GpuAbsToNs(clock_span_)/1000000));
     times("surfaces' pages",arrivals_);
+    times("desktop queue",desktop_queue_);
+    times("app queue",app_queue_);
+    times("surface wire",surface_wire_);
+    times("surface map",surface_map_);
+    line("surface promotions: %llu\n",static_cast<unsigned long long>(surface_promoted_));
     times("ring switches",config_.rings->switches());
     times("submissions",submits_);
     line("  of that %u for its place in the line, %u for the surfaces' marks, %u for the ring\n",longest_[0],longest_[1],longest_[2]);

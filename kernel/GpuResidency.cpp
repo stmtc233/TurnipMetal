@@ -217,7 +217,7 @@ IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32
         }
     } while(missing);
     if(charged)refund(charged);
-    GpuCallEnter(sweeper_);
+    sweeper_.wake();
     return status;
 }
 
@@ -257,22 +257,32 @@ IOReturn GpuDevice::useSurface(GpuConnection *c,void *surface,IOMemoryDescriptor
         }
     }
     if(surface)services.surface_done(surface,watch);
-    if(status)GpuCallEnter(sweeper_);
+    if(status)sweeper_.wake();
     return status;
 }
-/* worker_ is their thread: wiring a large surface takes milliseconds, most of them for zeroing its pages. */
+/* Dedicated worker threads wire surfaces in parallel: wiring a large surface takes milliseconds, most of them for zeroing its pages. */
+void GpuDevice::wakeWorker(bool render_server)
+{
+    for(unsigned i=render_server?0u:unsigned(DesktopWorkers);i<WorkerCount;++i)workers_[i].wake();
+}
 void GpuDevice::askLocked(GpuSurface *s,bool render_server)
 {
     if(s->pages==GpuSurfacePages::Wired)return;
     if(render_server && !s->for_render_server) {
         s->for_render_server=true;
-        if(s->listed_at) {asked_[false].remove(s);asked_[true].add(s);}
+        if(s->listed_at) {
+            asked_[false].remove(s);
+            asked_[true].add(s);
+            s->promoted_at=GpuNow();
+            ++surface_promoted_;
+            wakeWorker(true);
+        }
     }
     if(s->pages!=GpuSurfacePages::Cold)return;
     s->pages=GpuSurfacePages::Asked;++s->jobs;
-    s->asked=GpuNow();
+    s->asked=GpuNow();s->promoted_at=0;
     asked_[s->for_render_server].add(s);
-    GpuCallEnter(worker_);
+    wakeWorker(s->for_render_server);
 }
 void GpuDevice::useLocked(GpuSurface *s)
 {
@@ -284,25 +294,49 @@ void GpuDevice::leaveLocked(GpuSurface *s)
     s->idle_since=ticks_;
     if(s->pages==GpuSurfacePages::Wired)idle_[s->purgeable].add(s);
 }
-void GpuDevice::work()
+void GpuDevice::work(unsigned slot)
 {
+    const bool allow_app=slot>=DesktopWorkers;
+    const auto record=[](GpuTimes &t,uint32_t us) {if(t.add(us) && us>t.longest)t.longest=us;};
     for(;;) {
-        GpuSurface *s;
-        bool render_server;
+        GpuSurface *s=nullptr;
+        bool render_server=false,aborted=false;
         {
             GpuHeld held(lock_);
-            GpuSurfaceList &list=asked_[asked_[true].first!=nullptr];   /* the screen waits for the render server */
+            const bool desktop=asked_[true].first!=nullptr;
+            if(!desktop && !allow_app)break;
+            GpuSurfaceList &list=asked_[desktop];      /* the screen waits for the render server */
             if(!(s=list.first))break;
             list.remove(s);
             render_server=s->for_render_server;
+            if(!s->handles && s->jobs==1) {
+                s->pages=GpuSurfacePages::Cold;
+                s->for_render_server=false;
+                s->promoted_at=0;
+                leaveLocked(s);
+                aborted=true;
+            } else {
+                s->pages=GpuSurfacePages::Wiring;
+                const uint64_t now=GpuNow();
+                const uint64_t since=render_server && s->promoted_at?s->promoted_at:s->asked;
+                record(render_server?desktop_queue_:app_queue_,uint32_t(GpuAbsToNs(now-since)/1000));
+            }
         }
+        if(aborted) {sweeper_.wake();continue;}
+        uint32_t wire_us=0,map_us=0;
+        bool mapped=false;
         IOReturn status=charge(s->memory.bytes(),render_server);
-        if(!status && (status=pin(s)))refund(s->memory.bytes());
+        const bool wired_attempted=!status;
+        if(!status && (status=pin(s,&wire_us,&map_us,&mapped)))refund(s->memory.bytes());
+        bool unref=false;
         {
             GpuHeld held(lock_);
             s->pages=status?GpuSurfacePages::Cold:GpuSurfacePages::Wired;
             s->for_render_server=false;
+            s->promoted_at=0;
             if(!status)surface_bytes_+=s->memory.bytes();
+            if(wired_attempted)record(surface_wire_,wire_us);
+            if(mapped)record(surface_map_,map_us);
             unsigned lost=0;
             scheduler_.eachPending([&](GpuJob *job) {
                 for(unsigned i=0;i<job->surfaces;++i)if(job->surface()[i]==s) {
@@ -315,18 +349,27 @@ void GpuDevice::work()
                 snprintf(line,sizeof line,"a surface's pages cannot be the GPU's (%#x): skipped %u jobs",unsigned(status),lost);
                 config_.power.log(line);
             }
-            const auto took=uint32_t(GpuAbsToNs(GpuNow()-s->asked)/1000);
-            if(arrivals_.add(took))arrivals_.longest=took;
+            record(arrivals_,uint32_t(GpuAbsToNs(GpuNow()-s->asked)/1000));
             leaveLocked(s);
+            unref=!s->handles && !s->jobs;
         }
+        if(unref)sweeper_.wake();
         drive();
     }
     drive();
 }
-IOReturn GpuDevice::pin(GpuSurface *s)
+IOReturn GpuDevice::pin(GpuSurface *s,uint32_t *wire_us,uint32_t *map_us,bool *mapped)
 {
+    const uint64_t t0=GpuNow();
     IOReturn status=s->memory.wire();
-    if(!status && (status=config_.space->map(&s->range,s->memory,kSharedPages)))s->memory.unwire();
+    const uint64_t t1=GpuNow();
+    if(wire_us)*wire_us=uint32_t(GpuAbsToNs(t1-t0)/1000);
+    if(!status) {
+        if(mapped)*mapped=true;
+        status=config_.space->map(&s->range,s->memory,kSharedPages);
+        if(map_us)*map_us=uint32_t(GpuAbsToNs(GpuNow()-t1)/1000);
+        if(status)s->memory.unwire();
+    }
     return status;
 }
 void GpuDevice::unpin(GpuSurface *s)
@@ -433,7 +476,7 @@ void GpuDevice::tick()
 {
     if(!started_)return;
     __atomic_fetch_add(&ticks_,1,__ATOMIC_RELAXED);
-    GpuCallEnter(sweeper_);
+    sweeper_.wake();
 }
 void GpuDevice::sweepCall(void *self,void *)
 {

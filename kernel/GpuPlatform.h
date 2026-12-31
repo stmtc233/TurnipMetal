@@ -46,12 +46,81 @@ static inline GpuCall *GpuCallAllocate(GpuCallFn function,void *param0)
 static inline bool GpuCallEnter(GpuCall *call) {return thread_call_enter(call);}
 static inline bool GpuCallEnterDelayed(GpuCall *call,uint64_t deadline) {return thread_call_enter_delayed(call,deadline);}
 static inline bool GpuCallCancel(GpuCall *call) {return thread_call_cancel(call);}
+static inline void GpuCallFree(GpuCall *call)
+{
+    if(!call)return;
+    thread_call_cancel_wait(call);
+    thread_call_free(call);
+}
 static inline void GpuSleepUs(uint32_t microseconds)
 {
     if(microseconds>=1000)IOSleep(microseconds/1000);
     if(microseconds%1000)IODelay(microseconds%1000);
 }
 static inline void GpuDelayUs(uint32_t microseconds) {IODelay(microseconds);}
+
+/* Dedicated kernel worker thread: unlike THREAD_CALL_PRIORITY_KERNEL (target_thread_count=1, ADD_RATIO=4), each GpuWorker runs on its own
+ * kernel thread so surface wiring and teardown truly parallelize across cores and never starve each other in a shared thread_call group. */
+class GpuWorker {
+    GpuCallFn function_=nullptr;
+    void *param_=nullptr;
+    uint32_t pending_=0,stop_=0,exited_=0;
+    bool started_=false;
+    static void entry(void *self,wait_result_t)
+    {
+        auto *w=static_cast<GpuWorker *>(self);
+        for(;;) {
+            if(__atomic_exchange_n(&w->pending_,0u,__ATOMIC_SEQ_CST)) {
+                w->function_(w->param_,nullptr);
+                continue;
+            }
+            if(__atomic_load_n(&w->stop_,__ATOMIC_SEQ_CST))break;
+            const int wait=assert_wait(static_cast<event_t>(&w->pending_),THREAD_UNINT);
+            if(__atomic_load_n(&w->pending_,__ATOMIC_SEQ_CST) || __atomic_load_n(&w->stop_,__ATOMIC_SEQ_CST)) {
+                if(wait==THREAD_WAITING)clear_wait(current_thread(),THREAD_AWAKENED);
+                continue;
+            }
+            if(wait==THREAD_WAITING)thread_block(THREAD_CONTINUE_NULL);
+        }
+        __atomic_store_n(&w->exited_,1u,__ATOMIC_SEQ_CST);
+        thread_wakeup(static_cast<event_t>(&w->exited_));
+        thread_terminate(current_thread());
+    }
+public:
+    bool start(const char *name,GpuCallFn function,void *param)
+    {
+        function_=function;param_=param;
+        __atomic_store_n(&pending_,0u,__ATOMIC_SEQ_CST);
+        __atomic_store_n(&stop_,0u,__ATOMIC_SEQ_CST);
+        __atomic_store_n(&exited_,0u,__ATOMIC_SEQ_CST);
+        thread_t thread=THREAD_NULL;
+        if(kernel_thread_start(entry,this,&thread)!=KERN_SUCCESS) {function_=nullptr;param_=nullptr;return false;}
+        if(name)thread_set_thread_name(thread,name);
+        thread_deallocate(thread);
+        started_=true;
+        return true;
+    }
+    void wake()
+    {
+        if(!__atomic_exchange_n(&pending_,1u,__ATOMIC_SEQ_CST))
+            thread_wakeup(static_cast<event_t>(&pending_));
+    }
+    void stop()
+    {
+        if(!started_)return;
+        __atomic_store_n(&stop_,1u,__ATOMIC_SEQ_CST);
+        thread_wakeup(static_cast<event_t>(&pending_));
+        while(!__atomic_load_n(&exited_,__ATOMIC_SEQ_CST)) {
+            const int wait=assert_wait(static_cast<event_t>(&exited_),THREAD_UNINT);
+            if(__atomic_load_n(&exited_,__ATOMIC_SEQ_CST)) {
+                if(wait==THREAD_WAITING)clear_wait(current_thread(),THREAD_AWAKENED);
+                break;
+            }
+            if(wait==THREAD_WAITING)thread_block(THREAD_CONTINUE_NULL);
+        }
+        started_=false;function_=nullptr;param_=nullptr;
+    }
+};
 /* Whether the system is short of memory: at any level above kVMPressureNormal, 0, at which it asks programs, too, to give some back
  * (osfmk/vm/vm_pageout.c, exported by Mach.exports; the SDK has no header for it). */
 extern "C" kern_return_t mach_vm_pressure_level_monitor(boolean_t wait_for_pressure,unsigned int *pressure_level);
@@ -93,6 +162,7 @@ GpuCall *GpuCallAllocate(GpuCallFn function,void *param0);
 bool GpuCallEnter(GpuCall *call);
 bool GpuCallEnterDelayed(GpuCall *call,uint64_t deadline);
 bool GpuCallCancel(GpuCall *call);
+void GpuCallFree(GpuCall *call);
 void GpuSleepUs(uint32_t microseconds);
 void GpuDelayUs(uint32_t microseconds);
 bool GpuMemoryShort(void);
@@ -107,6 +177,19 @@ public:
     void unlock() {m_.unlock();if(HostUnlocked)HostUnlocked(this);}
 };
 using GpuSpin=GpuMutex;
+
+class GpuWorker {
+    GpuCall *call_=nullptr;
+public:
+    bool start(const char *,GpuCallFn function,void *param) {return (call_=GpuCallAllocate(function,param))!=nullptr;}
+    void wake() {if(call_)GpuCallEnter(call_);}
+    void stop()
+    {
+        if(!call_)return;
+        GpuCallFree(call_);
+        call_=nullptr;
+    }
+};
 #endif
 
 /* A deadline timeout_ns from now; UINT64_MAX stays "never". */
