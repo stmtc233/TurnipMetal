@@ -115,7 +115,7 @@ static void aRangeIsReusedOnceTheGpuIsDone(Queue *queue) {
 static void largeAllocationsAreTheKernels(Queue *queue) {
     const Allocation a = allocation(33 << 20, Storage::Private);
     const fake::Bo *bo = fake::find(a.address);
-    CHECK(bo->iova == a.address && !a.offset && !a.contents && bo->flags == GpuBoNoCpu);
+    CHECK(bo && bo->iova == a.address && !a.offset && !a.contents && bo->flags == (GpuBoNoCpu | GpuBoCached));
     CHECK(setPurgeable(device, a, Purgeable::Volatile) == Purgeable::Keep && bo->state == GpuBoVolatile);
     CHECK(setPurgeable(device, a, Purgeable::Keep) == Purgeable::Volatile);
     CHECK(setPurgeable(device, a, Purgeable::Empty) == Purgeable::Keep);
@@ -1503,6 +1503,73 @@ static void memorylessStencilTakesNoMemory(Queue *queue) {
     vkDestroyPipeline(device->handle, draws, nullptr);
 }
 
+static void memorylessTransientStaysInGmemAndFlags(Queue *queue) {
+    const uint64_t savedDebug = tu_env.debug;
+    const Allocation priv = allocation(1 << 20, Storage::Private);
+    const Allocation shared = allocation(1 << 20, Storage::Shared);
+    const Allocation ml = allocation(1 << 20, Storage::Memoryless);
+    CHECK(lazyState(priv) == LazyState::Backed && lazyState(shared) == LazyState::Backed && lazyState(ml) == LazyState::Unbacked);
+    const fake::Bo *mlBo = fake::find(ml.address);
+    CHECK(mlBo && mlBo->state == GpuBoEmpty && mlBo->flags == (GpuBoNoCpu | GpuBoUnbacked | GpuBoCached));
+    CHECK(givePages(device, ml) && lazyState(ml) == LazyState::Backed && mlBo->state == GpuBoKeep);
+    for (const Allocation &a : {priv, shared, ml})
+        free(device, a);
+
+    // A failed lazy backing is distinct from an unbacked allocation so the driver pool will not recycle it.
+    const Allocation failed = allocation(1 << 20, Storage::Memoryless);
+    fake::budget = fake::liveBytes();
+    CHECK(!givePages(device, failed) && lazyState(failed) == LazyState::Failed);
+    fake::budget = UINT64_MAX;
+    const Allocation recovered = allocation(1 << 20, Storage::Memoryless);
+    CHECK(givePages(device, recovered) && lazyState(recovered) == LazyState::Backed);
+    for (const Allocation &a : {failed, recovered})
+        free(device, a);
+
+    // Single-sample unbacked transient color attachment with CLEAR + DONT_CARE stays in GMEM (positive case).
+    tu_env.debug = 0;
+    const Picture target = picture(1024, 1024, VK_FORMAT_B8G8R8A8_UNORM, true, VK_SAMPLE_COUNT_1_BIT);
+    VkPipeline draws = graphics("fragment0");
+    CHECK(lazyState(target.memory) == LazyState::Unbacked);
+    VkCommandBuffer buffer = commands();
+    beginPass(buffer, target, {{0, 0}, {1024, 1024}}, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+    draw(buffer, draws, {1024, 1024});
+    vkCmdEndRendering(buffer);
+    CHECK(run(queue, buffer));
+    recycle(device, buffer);
+    CHECK(look(fake::jobs.back()).tiles && lazyState(target.memory) == LazyState::Unbacked &&
+          fake::find(target.memory.address)->state == GpuBoEmpty);
+    destroy(target);
+
+    // Forced SYSMEM negative control allocates backing memory for a fresh single-sample transient target.
+    tu_env.debug = noTileMemory;
+    const Picture sysTarget = picture(1024, 1024, VK_FORMAT_B8G8R8A8_UNORM, true, VK_SAMPLE_COUNT_1_BIT);
+    buffer = commands();
+    beginPass(buffer, sysTarget, {{0, 0}, {1024, 1024}}, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+    draw(buffer, draws, {1024, 1024});
+    vkCmdEndRendering(buffer);
+    CHECK(run(queue, buffer));
+    recycle(device, buffer);
+    CHECK(!look(fake::jobs.back()).tiles && lazyState(sysTarget.memory) == LazyState::Backed &&
+          fake::find(sysTarget.memory.address)->state == GpuBoKeep);
+    destroy(sysTarget);
+    vkDestroyPipeline(device->handle, draws, nullptr);
+
+    // Single-sample separate unbacked stencil keeps the pass in GMEM even when depth is backed for LRZ.
+    tu_env.debug = 0;
+    constexpr VkFormat D32 = VK_FORMAT_D32_SFLOAT, S8 = VK_FORMAT_S8_UINT;
+    VkPipeline dsDraws = graphics("fragment0", false, VK_SAMPLE_COUNT_1_BIT, D32, S8);
+    const Actions cleared = {VK_ATTACHMENT_LOAD_OP_CLEAR};
+    DepthStencil ds = {.formats = {D32, S8}};
+    ds.depth = picture(1024, 1024, D32, true, VK_SAMPLE_COUNT_1_BIT);
+    ds.stencil = picture(1024, 1024, S8, true, VK_SAMPLE_COUNT_1_BIT);
+    moves(queue, dsDraws, ds, {}, {1024, 1024}, VK_SAMPLE_COUNT_1_BIT, cleared, cleared);
+    CHECK(look(fake::jobs.back()).tiles && lazyState(ds.stencil.memory) == LazyState::Unbacked &&
+          fake::find(ds.stencil.memory.address)->state == GpuBoEmpty && lazyState(ds.depth.memory) == LazyState::Backed);
+    destroy(ds);
+    vkDestroyPipeline(device->handle, dsDraws, nullptr);
+    tu_env.debug = savedDebug;
+}
+
 // ---- memory by page
 
 static const fake::Bo *kernels(const Allocation &a) { return fake::byHandle(tu_darwin_handle(tu_device_memory_from_handle(a.memory)->bo)); }
@@ -2359,6 +2426,7 @@ int main(int, char **arguments) {
     depthAndStencilMayBeTwoPictures(queue);
     aLargerStencilKeepsItsEdges(queue);
     memorylessStencilTakesNoMemory(queue);
+    memorylessTransientStaysInGmemAndFlags(queue);
     aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(queue);
     aTileFunctionRunsForEveryTile(queue);
     theDispatchSetsTheThreadgroup(queue);
