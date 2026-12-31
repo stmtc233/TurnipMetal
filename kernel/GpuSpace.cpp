@@ -47,11 +47,15 @@ int laterRun(void *cookie,uint64_t offset,uint64_t *physical,uint64_t *bytes)
 
 volatile uint64_t *GpuSpace::tableCpu(void *cookie,uint64_t physical)
 {
+    if(physical%GpuPageSize)return nullptr;
     const auto *s=static_cast<const GpuSpace *>(cookie);
-    for(size_t i=0;i<s->chunk_count_;++i) {
-        const Chunk &c=s->chunks_[i];
-        if(physical>=c.physical && physical-c.physical<c.bytes && !(physical%GpuPageSize))
-            return reinterpret_cast<volatile uint64_t *>(c.cpu+(physical-c.physical));
+    size_t low=0,high=s->span_count_;
+    while(low<high) {
+        const size_t mid=low+(high-low)/2;
+        const SpanEntry &e=s->spans_[mid];
+        if(physical<e.physical)high=mid;
+        else if(physical-e.physical>=e.bytes)low=mid+1;
+        else return reinterpret_cast<volatile uint64_t *>(e.cpu+(physical-e.physical));
     }
     return nullptr;
 }
@@ -86,24 +90,77 @@ IOReturn GpuSpace::addChunk(size_t bytes)
 {
     if(chunk_count_==MaxChunks)return kIOReturnNoResources;
     Chunk &c=chunks_[chunk_count_];                    /* only growers get here, under grow_ */
-    const IOReturn status=c.memory.allocate(bytes,config_.output_bits,true);
+    const IOReturn status=c.memory.allocate(bytes,config_.output_bits,false);
     if(status)return status;
-    c.physical=c.memory.spans()[0].physical;c.cpu=static_cast<unsigned char *>(c.memory.mapping());c.bytes=bytes;
-    GpuHeld held(lock_);
-    ++chunk_count_;
-    for(size_t at=bytes;at;at-=GpuPageSize)tableRelease(this,c.physical+at-GpuPageSize,nullptr);
+    c.cpu=static_cast<unsigned char *>(c.memory.mapping());c.bytes=bytes;
+    const size_t add_spans=c.memory.spanCount();
+    const size_t new_count=span_count_+add_spans;
+    SpanEntry *added=IONew(SpanEntry,add_spans);
+    SpanEntry *merged=nullptr;
+    if(!added || !(merged=IONew(SpanEntry,new_count))) {
+        if(added)IODelete(added,SpanEntry,add_spans);
+        c.memory.release();c.cpu=nullptr;c.bytes=0;
+        return kIOReturnNoMemory;
+    }
+    /* Sort the new chunk's physical spans and build a local free list completely outside lock_. */
+    const GpuSpan *raw=c.memory.spans();
+    uint64_t local_head=0;
+    volatile uint64_t *local_tail=nullptr;
+    size_t added_pages=0;
+    for(size_t i=0;i<add_spans;++i) {
+        unsigned char *const scpu=c.cpu+raw[i].offset;
+        const SpanEntry entry={raw[i].physical,scpu,raw[i].bytes};
+        size_t pos=i;
+        while(pos && added[pos-1].physical>entry.physical) {added[pos]=added[pos-1];--pos;}
+        added[pos]=entry;
+        for(size_t off=0;off<raw[i].bytes;off+=GpuPageSize) {
+            const uint64_t phys=raw[i].physical+off;
+            auto *const page=reinterpret_cast<volatile uint64_t *>(scpu+off);
+            *page=local_head;
+            if(!local_tail)local_tail=page;
+            local_head=phys;
+            ++added_pages;
+        }
+    }
+    size_t a=0,b=0,out=0;
+    while(a<span_count_ && b<add_spans)
+        merged[out++]=(spans_[a].physical<added[b].physical)?spans_[a++]:added[b++];
+    while(a<span_count_)merged[out++]=spans_[a++];
+    while(b<add_spans)merged[out++]=added[b++];
+    IODelete(added,SpanEntry,add_spans);
+
+    SpanEntry *const old_spans=spans_;
+    const size_t old_cap=span_capacity_;
+    (void)old_cap;
+    {
+        GpuHeld held(lock_);
+        if(local_tail) {
+            *local_tail=free_head_;
+            free_head_=local_head;
+        }
+        __atomic_store_n(&free_pages_,free_pages_+added_pages,__ATOMIC_RELAXED);
+        spans_=merged;span_count_=new_count;span_capacity_=new_count;
+        ++chunk_count_;
+    }
+    if(old_spans)IODelete(old_spans,SpanEntry,old_cap);
     return kIOReturnSuccess;
 }
-/* Outside lock_, which every submission takes: contiguous memory can take long to find. */
+/* Outside lock_, which every submission takes. Non-contiguous chunks avoid multi-megabyte contiguous stalls. */
 IOReturn GpuSpace::grow(size_t pages)
 {
     GpuHeld held(grow_);
     while(__atomic_load_n(&free_pages_,__ATOMIC_RELAXED)<pages) {
         IOReturn status=kIOReturnNoMemory;
-        for(size_t bytes=chunk_count_?size_t(2)<<20:size_t(128)<<10;status && bytes>=size_t(128)<<10;bytes/=4)status=addChunk(bytes);
+        const size_t start=chunk_count_?size_t(256)<<10:size_t(128)<<10;
+        for(size_t bytes=start;status && bytes>=size_t(64)<<10;bytes/=2)status=addChunk(bytes);
         if(status)return status;
     }
     return kIOReturnSuccess;
+}
+void GpuSpace::growCall(void *self,void *)
+{
+    auto *space=static_cast<GpuSpace *>(self);
+    if(!space->dead())(void)space->grow(HighWatermark);
 }
 
 /* ---- bring-up */
@@ -120,6 +177,18 @@ IOReturn GpuSpace::prepare(const GpuSpaceConfig &config,uint64_t *root)
     if(ArmSmmu4KPagedInit(&space_,&kit,&pages))return kIOReturnBadArgument;
     *root=space_.root_physical;
     return kIOReturnSuccess;
+}
+bool GpuSpace::startGrower()
+{
+    if(__atomic_load_n(&grower_started_,__ATOMIC_ACQUIRE) || config_.pool_end<=config_.pool_start)return true;
+    if(!grower_.start("Sm8750Gpu-ptable",growCall,this))return false;
+    __atomic_store_n(&grower_started_,true,__ATOMIC_RELEASE);
+    return true;
+}
+void GpuSpace::stopGrower()
+{
+    if(!__atomic_exchange_n(&grower_started_,false,__ATOMIC_ACQ_REL))return;
+    grower_.stop();
 }
 IOReturn GpuSpace::attach(const GpuWalker &walker)
 {
@@ -203,7 +272,7 @@ void GpuSpace::release(GpuRange *range)
 /* The tables or the TLB are in an unknown state: the streams fault from now on, so no page is reached any more. */
 void GpuSpace::fail()
 {
-    dead_=true;
+    __atomic_store_n(&dead_,true,__ATOMIC_RELEASE);
     walker_.fault(walker_.context);
 }
 IOReturn GpuSpace::map(GpuRange *range,const GpuMemory &memory,GpuAccess access)
@@ -240,6 +309,7 @@ IOReturn GpuSpace::put(uint64_t iova,uint64_t bytes,const ArmSmmu4KPagedRuns &ru
         const IOReturn status=grow(need);              /* the refused try read no run */
         if(status)return status;
     }
+    if(__atomic_load_n(&grower_started_,__ATOMIC_ACQUIRE) && __atomic_load_n(&free_pages_,__ATOMIC_RELAXED)<LowWatermark)grower_.wake();
     return kIOReturnSuccess;
 }
 IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAccess access)

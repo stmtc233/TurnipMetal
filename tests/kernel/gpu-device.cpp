@@ -1302,6 +1302,204 @@ static void clocks()
     }
 }
 
+/* Blocked sweeper teardown must not starve concurrent desktop surface wiring or block createBo on pages_. */
+static void parallelWorkersAndSweeper()
+{
+    Rig rig;
+    Client app(rig,"app"),server(rig,"server",true);
+    IOSurface *victim_surface=Rig::surface(1,Page,{&app.task});
+    Pages &victim=*victim_surface->memory->pages;
+    Pages &screen=*Rig::surface(2,Page,{&server.task})->memory->pages;
+    const auto v=app.import(1);
+    const auto aq=app.queue(),sq=server.queue();
+    app.submit(aq.handle,{{app.ib(1)},{{v.handle,GpuSurfaceRead,0}}});
+    rig.run();
+    CHECK(victim.wired==1);
+
+    std::atomic<bool> in_sweep{false},release_sweep{false};
+    victim.unwired=[&] {
+        in_sweep.store(true,std::memory_order_release);
+        for(int i=0;i<2000 && !release_sweep.load(std::memory_order_acquire);++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    CHECK(!rig.device.closeHandle(app.c,v.handle));
+    struct AutoCalls {
+        AutoCalls() {HostManualCalls(false);}
+        ~AutoCalls() {HostManualCalls(true);}
+    } auto_calls;
+    rig.device.tick();
+    for(int i=0;i<2000 && !in_sweep.load(std::memory_order_acquire);++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(in_sweep.load(std::memory_order_acquire));
+
+    /* Surface teardown runs off pages_, and desktop wiring runs on a dedicated worker thread. */
+    const auto extra=server.bo(Page);
+    CHECK(rig.reach(extra.iova));
+    const auto sc=server.import(2);
+    server.submit(sq.handle,{{server.ib(2)},{{sc.handle,GpuSurfaceRead,0}}});
+    for(int i=0;i<2000 && !__atomic_load_n(&screen.wired,__ATOMIC_ACQUIRE);++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(__atomic_load_n(&screen.wired,__ATOMIC_ACQUIRE)==1);
+
+    release_sweep.store(true,std::memory_order_release);
+    CHECK(HostCallsIdle(2000));
+    HostManualCalls(true);
+    rig.run();
+    CHECK((rig.ran==Tags{1,2}));
+    CHECK(!victim.wired && !victim_surface->references);
+
+    char desc[4096]={};
+    rig.device.describe(desc,sizeof desc);
+    CHECK(std::strstr(desc,"desktop queue:") && std::strstr(desc,"app queue:") &&
+        std::strstr(desc,"surface wire:") && std::strstr(desc,"surface map:") &&
+        std::strstr(desc,"surface promotions:"));
+}
+
+/* Cold jobs must not wake the GPU before their surface pages are wired. */
+static void coldJobSkipsPowerAcquire()
+{
+    Rig rig;
+    Client a(rig);
+    Rig::surface(1,Page,{&a.task});
+    const auto s=a.import(1);
+    const auto q=a.queue();
+    rig.asleep=true;
+    a.submit(q.handle,{{a.ib(1)},{{s.handle,GpuSurfaceRead,0}}});
+    rig.device.retired();
+    CHECK(rig.asleep && !rig.onRing());
+}
+
+/* Closing a purgeable buffer while unback() runs must destroy it cleanly once unback() returns. */
+static void closeDuringUnback()
+{
+    Rig rig;
+    Client a(rig);
+    const GpuBoCreated b=a.bo(4*Page);
+    Pages &pages=*Pages::newest;
+    bool closed_in_unwire=false;
+    pages.unwired=[&] {
+        CHECK(!rig.device.closeHandle(a.c,b.handle));
+        closed_in_unwire=true;
+    };
+    uint32_t before=99;
+    CHECK(!rig.device.setBoState(a.c,{b.handle,GpuBoVolatile,0},&before) && before==GpuBoKeep);
+    rig.settle();
+    CHECK(closed_in_unwire && !rig.device.wiredBytes() && rig.device.closeHandle(a.c,b.handle)==kIOReturnBadArgument);
+}
+
+/* Resident setBoState() fast path stays lock-only and leaves memory accounting consistent. */
+static void fastPathAndScatterTables()
+{
+    Rig rig;
+    Client a(rig);
+    const GpuBoCreated b=a.bo(4*Page);
+    const uint64_t held=rig.device.wiredBytes();
+    uint32_t before=99;
+    CHECK(!rig.device.setBoState(a.c,{b.handle,GpuBoVolatile,0},&before) && before==GpuBoKeep);
+    CHECK(!rig.device.setBoState(a.c,{b.handle,GpuBoKeep,0},&before) && before==GpuBoVolatile);
+    rig.settle();
+    CHECK(rig.reach(b.iova) && rig.device.wiredBytes()==held);
+
+    /* Force SMMU page-table pool growth beyond the initial 128 KiB chunk across many 2 MiB-strided mappings. */
+    std::vector<GpuRange> ranges(80);
+    std::vector<std::unique_ptr<GpuMemory>> mems;
+    const uint64_t stride=UINT64_C(2)<<20;
+    for(size_t i=0;i<ranges.size();++i) {
+        auto m=std::make_unique<GpuMemory>();
+        CHECK(!m->allocate(Page,36,false));
+        CHECK(!rig.space.reserveAt(&ranges[i],(UINT64_C(1)<<30)+i*stride,Page));
+        CHECK(!rig.space.map(&ranges[i],*m,{ArmSmmu4KRead,true}));
+        CHECK(rig.reach(ranges[i].iova)==m->spans()[0].physical);
+        mems.push_back(std::move(m));
+    }
+    CHECK(rig.space.tableBytes()>(size_t(128)<<10) && !rig.space.dead());
+    for(GpuRange &r:ranges)rig.space.release(&r);
+    for(auto &m:mems)m->release();
+    CHECK(!rig.space.dead());
+}
+
+/* Sparse handle-publication failure must unmap, detach with exact size, and restore sparseBytes charge. */
+static void sparseCreateFailureRestoresBudget()
+{
+    Rig rig;
+    Client a(rig);
+    const uint64_t bytes=UINT64_C(1)<<20;
+    GpuBoCreated out{};
+    a.c->closed=true;
+    const IOReturn status=a.create(&out,{0,bytes,GpuBoNew,GpuBoSparse});
+    a.c->closed=false;
+    CHECK(status==kIOReturnNoResources && !out.handle && !rig.device.wiredBytes());
+}
+
+/* Near-budget allocation must wait for in-flight off-pages_ unpin() rather than failing spuriously. */
+static void concurrentReclamationWaits()
+{
+    constexpr uint64_t Large=UINT64_C(1)<<20;
+    Rig rig(2*Large+16*Page);
+    Client a(rig,"a");
+    IOSurface *s=Rig::surface(1,Large,{&a.task});
+    Pages &sp=*s->memory->pages;
+    const auto bo=a.import(1);
+    const auto q=a.queue();
+    a.submit(q.handle,{{a.ib(1)},{{bo.handle,GpuSurfaceRead,0}}});
+    rig.run();
+    s->setPurgeable(IOSurface::Volatile);
+    rig.device.tick();
+    rig.device.tick();
+
+    std::atomic<bool> in_unpin{false},release_unpin{false},alloc_done{false};
+    sp.unwired=[&] {
+        in_unpin.store(true,std::memory_order_release);
+        for(int i=0;i<2000 && !release_unpin.load(std::memory_order_acquire);++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    struct AutoCalls {
+        AutoCalls() {HostManualCalls(false);}
+        ~AutoCalls() {HostManualCalls(true);}
+    } auto_calls;
+    rig.device.tick();
+    for(int i=0;i<2000 && !in_unpin.load(std::memory_order_acquire);++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(in_unpin.load(std::memory_order_acquire));
+
+    GpuBoCreated fresh{};
+    std::atomic<IOReturn> alloc_status{kIOReturnBusy};
+    std::thread waiter([&] {
+        alloc_status.store(a.create(&fresh,{0,2*Large,GpuBoNew,0}),std::memory_order_release);
+        alloc_done.store(true,std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK(!alloc_done.load(std::memory_order_acquire));
+    release_unpin.store(true,std::memory_order_release);
+    waiter.join();
+    CHECK(alloc_status.load(std::memory_order_acquire)==kIOReturnSuccess && fresh.handle && rig.device.wiredBytes()==2*Large+Page);
+    CHECK(HostCallsIdle(2000));
+    HostManualCalls(true);
+    CHECK(!rig.device.closeHandle(a.c,fresh.handle));
+    CHECK(!rig.device.closeHandle(a.c,bo.handle));
+    rig.settle();
+    CHECK(rig.device.wiredBytes()==Page);
+}
+
+/* Failure at any startup slot (binder, sweeper, workers[0..3], page-table grower) must unwind all started calls. */
+static void workerStartupUnwinds()
+{
+    for(unsigned fail_at=1;fail_at<=3+GpuDevice::WorkerCount;++fail_at) {
+        Machine machine;
+        const size_t base=HostLiveCalls();
+        GpuDeviceConfig config{};
+        config.rings=&machine.rings;config.space=&machine.space;config.output_bits=36;
+        config.info.budget_bytes=UINT64_C(1)<<20;config.info.max_bo_bytes=GpuMemoryMaxBytes;config.info.chip_id=0x44050001;
+        config.power={&machine,[](void *) {return kIOReturnSuccess;},[](void *) {},[](void *) {return true;},[](void *) {},
+            [](void *) {return false;},[](void *) {},[](const char *) {}};
+        GpuDevice dev;
+        HostFailCallAllocateAt(fail_at);
+        CHECK(dev.start(config)==kIOReturnNoMemory);
+        HostFailCallAllocateAt(0);
+        CHECK(HostLiveCalls()==base);
+    }
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -1310,6 +1508,8 @@ int main()
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();
     waiting();polledFence();sharedEvents();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
+    parallelWorkersAndSweeper();coldJobSkipsPowerAcquire();closeDuringUnback();fastPathAndScatterTables();
+    sparseCreateFailureRestoresBudget();concurrentReclamationWaits();workerStartupUnwinds();
     HostShutdown();
     if(!failures)std::puts("gpu device: ok");
     return failures!=0;

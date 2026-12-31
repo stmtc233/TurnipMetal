@@ -148,6 +148,7 @@ namespace {
 std::vector<GpuCall *> &calls() {static std::vector<GpuCall *> v;return v;}
 bool gManual=false;
 uint64_t gDelayed=0;
+unsigned gFailAllocAt=0;
 
 void work(GpuCall *call)
 {
@@ -170,6 +171,10 @@ void work(GpuCall *call)
 
 GpuCall *GpuCallAllocate(GpuCallFn function,void *param0)
 {
+    {
+        std::lock_guard<std::mutex> g(lock());
+        if(gFailAllocAt && !--gFailAllocAt)return nullptr;
+    }
     GpuCall *call=new GpuCall;
     call->function=function;call->param0=param0;
     {
@@ -178,6 +183,21 @@ GpuCall *GpuCallAllocate(GpuCallFn function,void *param0)
     }
     call->worker=std::thread(work,call);
     return call;
+}
+
+void GpuCallFree(GpuCall *call)
+{
+    if(!call)return;
+    {
+        std::lock_guard<std::mutex> g(lock());
+        auto &v=calls();
+        v.erase(std::remove(v.begin(),v.end(),call),v.end());
+        call->stop=true;
+        call->pending=false;
+        changed().notify_all();
+    }
+    if(call->worker.joinable())call->worker.join();
+    delete call;
 }
 
 bool GpuCallEnter(GpuCall *call)
@@ -298,4 +318,14 @@ bool HostLastExact(void)
 {
     std::lock_guard<std::mutex> g(lock());
     return gLastExact;
+}
+void HostFailCallAllocateAt(unsigned n)
+{
+    std::lock_guard<std::mutex> g(lock());
+    gFailAllocAt=n;
+}
+size_t HostLiveCalls(void)
+{
+    std::lock_guard<std::mutex> g(lock());
+    return calls().size();
 }

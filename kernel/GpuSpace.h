@@ -27,6 +27,9 @@ public:
     GpuSpace &operator=(const GpuSpace &)=delete;
     IOReturn prepare(const GpuSpaceConfig &,uint64_t *root);
     IOReturn attach(const GpuWalker &);
+    /* Start/stop the async low-watermark page-table grower once device bring-up succeeds. */
+    bool startGrower();
+    void stopGrower();
 
     /* The lowest free addresses of the pool, 64 KiB aligned and never across a 4 GiB line, which the firmware cannot fetch over. Refused
      * when less than kept would be left. */
@@ -52,12 +55,14 @@ public:
     size_t rangeCount() const {return count_;}
     /* For the log: what becomes of a write to a hollow range. */
     const char *hollowWrites() const {return !nothing_.wired()?"none yet":nothing_access_.permissions&ArmSmmu4KWrite?"lost":"a fault each";}
-    bool dead() const {return dead_;}
+    bool dead() const {return __atomic_load_n(&dead_,__ATOMIC_ACQUIRE);}
 
 private:
-    enum : size_t {MaxChunks=256};
-    struct Chunk {uint64_t physical;unsigned char *cpu;size_t bytes;GpuMemory memory;};
+    enum : size_t {MaxChunks=2048,LowWatermark=16,HighWatermark=64};
+    struct Chunk {unsigned char *cpu;size_t bytes;GpuMemory memory;};
+    struct SpanEntry {uint64_t physical;unsigned char *cpu;size_t bytes;};
     GpuMutex lock_,grow_;
+    GpuWorker grower_;
     GpuSpaceConfig config_{};
     ArmSmmu4KPagedSpace space_{};
     GpuRange **ranges_=nullptr;                        /* by address */
@@ -66,11 +71,13 @@ private:
     uint64_t hint_=0;                                  /* nothing free in the pool below it */
     Chunk *chunks_=nullptr;
     size_t chunk_count_=0,free_pages_=0;
+    SpanEntry *spans_=nullptr;                         /* sorted by physical address; read under lock_, replaced under grow_+lock_ */
+    size_t span_count_=0,span_capacity_=0;
     uint64_t free_head_=0;                             /* free table pages, linked through their first word */
     GpuWalker walker_{};
     GpuMemory nothing_;                                /* the page of zeros that hollow ranges have everywhere */
     GpuAccess nothing_access_{};
-    bool attached_=false,dead_=false,stale_=false;
+    bool attached_=false,dead_=false,stale_=false,grower_started_=false;
 
     size_t after(uint64_t iova) const;
     IOReturn insert(GpuRange *,size_t at);
@@ -81,6 +88,7 @@ private:
     void cut(const GpuRange *,const GpuBindRange *pieces,unsigned count);
     bool flush(uint64_t iova,uint64_t bytes);
     void fail();
+    static void growCall(void *self,void *);
     static int tableAllocate(void *,uint64_t *,volatile uint64_t **);
     static void tableRelease(void *,uint64_t,volatile uint64_t *);
     static volatile uint64_t *tableCpu(void *,uint64_t);

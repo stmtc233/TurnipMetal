@@ -28,4 +28,8 @@ uint64_t HostDelayed(void);
 void HostMemoryShort(bool);
 /* Whether the last GpuAssertWait asked for an exact deadline. */
 bool HostLastExact(void);
+/* Fail the n-th subsequent GpuCallAllocate call (1-based; 0 disables). */
+void HostFailCallAllocateAt(unsigned n);
+/* Count of currently live GpuCall objects (not yet freed or shut down). */
+size_t HostLiveCalls(void);
 #endif

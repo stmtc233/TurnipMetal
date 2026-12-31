@@ -25,6 +25,12 @@ IOReturn GpuDevice::start(const GpuDeviceConfig &config)
             return kIOReturnNoMemory;
         }
     }
+    if(config_.space && !config_.space->startGrower()) {
+        for(unsigned j=WorkerCount;j>0;--j)workers_[j-1].stop();
+        sweeper_.stop();
+        GpuCallFree(binder_);binder_=nullptr;
+        return kIOReturnNoMemory;
+    }
     __atomic_store_n(&started_,true,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
