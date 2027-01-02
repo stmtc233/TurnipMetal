@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: stmtc233 <stmtc233@163.com>
+Date: Sat, 2 Jan 2027 21:20:00 +0800
+Subject: [PATCH] ir3: Keep slice order for 3D image writes
+
+Z-column workgroup rasterization order scatters concurrent writes across
+separate 3D slices and pages, and pairs with non-macrotile-aligned
+workgroup tile heights in ir3_cs_wg_tile_height() (for example
+wgtileheight = 5 for 16x4x1, instead of a 16-row UBWC macrotile
+multiple). On Adreno 830, keeping slice order for compute shaders that
+write 3D images improves 5x 480x270x128 RGBA16F 3D write throughput by
+3.86x with 2 MiB pages and 5.31x with 4 KiB pages.
+
+---
+ src/freedreno/ir3/ir3_shader.h | 24 +++++++-----------------
+ 1 file changed, 7 insertions(+), 17 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index 2f1269b..30270ce 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1505,28 +1505,18 @@ ir3_shader_branchstack_hw(const struct ir3_shader_variant *v)
+ 
+ /* Z column order (SP_CS_WGE_CNTL.WORKGROUPRASTORDERZFIRSTEN) launches all
+  * workgroups along z of one (x, y) back to back, which keeps data shared by
+- * neighbouring slices in the cache. When writing a 3D image, launching slice by
+- * slice gives better cache locality if a workgroup spans several slices, or if
+- * a slice is small. num_groups is NULL when it is not known.
++ * neighbouring slices in the cache. When writing a 3D or array image, launch
++ * slice by slice instead: on a830, z-column order scatters writes across
++ * separate 3D slices/pages and pairs with misaligned tile heights in
++ * ir3_cs_wg_tile_height(), causing severe cache/TLB thrashing.
+  */
+ static inline bool
+ ir3_cs_z_column_order(const struct ir3_shader_variant *v,
+                       const uint16_t *local_size, const uint32_t *num_groups)
+ {
+-   if (!v->cs.writes_3d_image)
+-      return true;
+-   if (local_size[2] > 1)
+-      return false;
+-   if (!num_groups)
+-      return true;
+-
+-   /* Assuming the CS reads some data per invocation shared across z, a larger
+-    * slice reads more than the cache holds, and z column order keeps that data
+-    * cached.
+-    */
+-   uint64_t slice_size =
+-      (uint64_t)num_groups[0] * local_size[0] * num_groups[1] * local_size[1];
+-   return slice_size > 16384;
++   (void)local_size;
++   (void)num_groups;
++   return !v->cs.writes_3d_image;
+ }
+ 
+ /* The GPU launches workgroups in tiles of WGTILEWIDTH x WGTILEHEIGHT
