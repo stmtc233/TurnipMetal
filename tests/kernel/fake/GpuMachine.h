@@ -76,13 +76,21 @@ class Machine : public GpuModel {
     static Machine *self(void *context) {return static_cast<Machine *>(context);}
 public:
     FakeRings rings;
+    unsigned flush_pages=0,flush_all=0;
     Machine()
     {
         CHECK(!space.prepare({39,36,UINT64_C(1)<<39,UINT64_C(1)<<29,UINT64_C(1)<<39},&root_));
         CHECK(!space.attach({this,root_,
             [](void *c,uint64_t iova,uint64_t bytes) {
                 if(self(c)->asleep || self(c)->recovering)return kIOReturnNotReady;
+                ++self(c)->flush_pages;
                 for(uint64_t page=iova;page<iova+bytes;page+=Page)self(c)->flushPage(page);
+                return kIOReturnSuccess;
+            },
+            [](void *c) {
+                if(self(c)->asleep || self(c)->recovering)return kIOReturnNotReady;
+                self(c)->flushAll();
+                ++self(c)->flush_all;
                 return kIOReturnSuccess;
             },
             [](void *c) {

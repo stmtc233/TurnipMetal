@@ -40,8 +40,12 @@ protected:
 struct GpuWalker {
     void *context;
     uint64_t root;                                     /* the table it begins at */
-    /* Nothing of the range is left in the TLB. kIOReturnNotReady: the registers do not answer, though a job may still run. */
+    /* Leaf translations of [iova, iova + bytes) (4 KiB / contiguous L3 leaves) are no longer in the TLB.
+     * kIOReturnNotReady: the registers do not answer, though a job may still run. */
     IOReturn (*flush)(void *,uint64_t iova,uint64_t bytes);
+    /* Nothing of the context (block descriptors, leaves, or walk caches) is left in the TLB.
+     * Same kIOReturnNotReady / still() / settle() power rules as flush(). */
+    IOReturn (*flushAll)(void *);
     /* After that, may wait: true once no job runs before settle(); false: ask flush() again. */
     bool (*still)(void *);
     /* Nothing at all is left in it, before the first job after the GPU slept. */

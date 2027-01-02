@@ -1470,6 +1470,135 @@ static void clocks()
     }
 }
 
+static void superpages()
+{
+    constexpr uint64_t Block2M=UINT64_C(1)<<21,Cont64K=UINT64_C(1)<<16;
+    Rig rig;
+    const auto alignedContig=[&](GpuMemory &mem,size_t bytes,uint64_t align) {
+        for(int i=0;i<2048;++i) {
+            GpuMemory probe;
+            CHECK(!probe.allocate(Page,36,true));
+            const uint64_t next=probe.spans()[0].physical+2*Page;
+            probe.release();
+            if(!(next%align))break;
+            if(next%(2*Page)) {
+                GpuMemory parity;
+                CHECK(!parity.allocate(2*Page,36,true));
+                const uint64_t after=parity.spans()[0].physical+3*Page;
+                parity.release();
+                if(!(after%align))break;
+            }
+        }
+        CHECK(!mem.allocate(bytes,36,true));
+        CHECK(!(mem.spans()[0].physical%align));
+    };
+
+    /* 1) Contiguous 2 MiB mapping: 2 MiB IOVA alignment, blocks_2m == 1, read/write at start/mid/end,
+     * unmap triggers flush_all (not flush_pages), and no stale L2 block TLB entries remain even when PA is reused. */
+    GpuMemory mem2m,other2m;
+    alignedContig(mem2m,Block2M,Block2M);
+    alignedContig(other2m,Block2M,Block2M);
+    const uint64_t pa2m=mem2m.spans()[0].physical;
+    GpuRange r;
+    const auto c0=rig.space.counters();
+    CHECK(!rig.space.reserve(&r,Block2M));
+    CHECK(!(r.iova%Block2M) && r.bytes==Block2M);
+    CHECK(!rig.space.map(&r,mem2m,{ArmSmmu4KRead|ArmSmmu4KWrite,true}));
+    const auto c1=rig.space.counters();
+    CHECK(c1.blocks_2m==c0.blocks_2m+1 && c1.cont_64k==c0.cont_64k && c1.pages_4k==c0.pages_4k);
+    for(const uint64_t off:{UINT64_C(0),Block2M/2,Block2M-4}) {
+        CHECK(rig.reach(r.iova+off,true)==pa2m+off);
+        rig.store(r.iova+off,0x12340000u+uint32_t(off));
+        CHECK(rig.load(r.iova+off)==0x12340000u+uint32_t(off));
+    }
+    const unsigned fp0=rig.flush_pages,fa0=rig.flush_all;
+    rig.space.unmap(&r);
+    CHECK(rig.flush_all==fa0+1 && rig.flush_pages==fp0);
+    for(const uint64_t off:{UINT64_C(0),Block2M/2,Block2M-4})CHECK(!rig.reach(r.iova+off));
+    /* Same PA reused read-only at same IOVA: stale writable TLB entry must not survive. */
+    CHECK(!rig.space.map(&r,mem2m,{ArmSmmu4KRead,true}));
+    CHECK(rig.reach(r.iova)==pa2m && !rig.reach(r.iova,true));
+    rig.space.unmap(&r);
+    CHECK(rig.flush_all==fa0+2 && rig.flush_pages==fp0);
+    /* Different PA at same IOVA: reads must observe the new backing, not the old PA. */
+    CHECK(!rig.space.map(&r,other2m,{ArmSmmu4KRead|ArmSmmu4KWrite,true}));
+    rig.store(r.iova,0xfeedfaceu);
+    CHECK(rig.load(r.iova)==0xfeedfaceu && rig.reach(r.iova)==other2m.spans()[0].physical);
+    rig.space.release(&r);
+    CHECK(rig.flush_all==fa0+3 && rig.flush_pages==fp0);
+
+    /* 2) asleep == true during 2 MiB block unmap defers flushAll to settle(), which clears the L2 block from tlb_. */
+    GpuRange rs;
+    const auto cs0=rig.space.counters();
+    CHECK(!rig.space.reserve(&rs,Block2M));
+    CHECK(!rig.space.map(&rs,mem2m,{ArmSmmu4KRead|ArmSmmu4KWrite,true}));
+    const auto cs1=rig.space.counters();
+    CHECK(cs1.blocks_2m==cs0.blocks_2m+1);
+    for(const uint64_t off:{UINT64_C(0),Block2M/2,Block2M-4})CHECK(rig.reach(rs.iova+off)==pa2m+off);
+    const unsigned fa2=rig.flush_all;
+    rig.asleep=true;
+    rig.space.unmap(&rs);
+    CHECK(rig.flush_all==fa2);
+    CHECK(rig.reach(rs.iova)==pa2m);
+    rig.space.settle();
+    for(const uint64_t off:{UINT64_C(0),Block2M/2,Block2M-4})CHECK(!rig.reach(rs.iova+off));
+    rig.asleep=false;
+    rig.space.release(&rs);
+
+    /* 3) > 512 pages (513 pages = 2 MiB + 4 KiB mixed) triggers flush_all. */
+    GpuMemory mem513;
+    alignedContig(mem513,Block2M+Page,Block2M);
+    GpuRange r513;
+    const auto c4=rig.space.counters();
+    CHECK(!rig.space.reserve(&r513,Block2M+Page));
+    CHECK(!rig.space.map(&r513,mem513,{ArmSmmu4KRead|ArmSmmu4KWrite,true}));
+    const auto c5=rig.space.counters();
+    CHECK(c5.blocks_2m==c4.blocks_2m+1 && c5.pages_4k==c4.pages_4k+1);
+    const unsigned fp2=rig.flush_pages,fa3=rig.flush_all;
+    rig.space.release(&r513);
+    CHECK(rig.flush_all==fa3+1 && rig.flush_pages==fp2);
+
+    /* 4) Contiguous 64 KiB mapping: cont_64k == 1, read/write across all 16 pages, unmap uses leaf flush. */
+    GpuMemory mem64k;
+    alignedContig(mem64k,Cont64K,Cont64K);
+    const uint64_t pa64k=mem64k.spans()[0].physical;
+    GpuRange r64;
+    const auto c2=rig.space.counters();
+    CHECK(!rig.space.reserve(&r64,Cont64K));
+    CHECK(!rig.space.map(&r64,mem64k,{ArmSmmu4KRead|ArmSmmu4KWrite,true}));
+    const auto c3=rig.space.counters();
+    CHECK(c3.blocks_2m==c2.blocks_2m && c3.cont_64k==c2.cont_64k+1 && c3.pages_4k==c2.pages_4k);
+    for(uint64_t off=0;off<Cont64K;off+=Page) {
+        CHECK(rig.reach(r64.iova+off,true)==pa64k+off);
+        rig.store(r64.iova+off,0x55aa0000u+uint32_t(off));
+        CHECK(rig.load(r64.iova+off)==0x55aa0000u+uint32_t(off));
+    }
+    const unsigned fp1=rig.flush_pages,fa1=rig.flush_all;
+    rig.space.release(&r64);
+    CHECK(rig.flush_all==fa1 && rig.flush_pages==fp1+1);
+    for(uint64_t off=0;off<Cont64K;off+=Page)CHECK(!rig.reach(r64.iova+off));
+
+    /* 5) Hollow/sparse >= 2 MiB stays strictly 4 KiB, and > 512 hollow pages also triggers flush_all. */
+    GpuRange rh;
+    const auto c6=rig.space.counters();
+    CHECK(!rig.space.reserve(&rh,Block2M+Page));
+    CHECK(!rig.space.hollow(&rh));
+    const auto c7=rig.space.counters();
+    CHECK(c7.blocks_2m==c6.blocks_2m && c7.cont_64k==c6.cont_64k && c7.pages_4k==c6.pages_4k+513);
+    const GpuBindRange piece={0,0,512};
+    CHECK(!rig.space.rebind(&rh,&piece,1,&mem2m,{ArmSmmu4KRead|ArmSmmu4KWrite,true}));
+    const auto c8=rig.space.counters();
+    CHECK(c8.blocks_2m==c6.blocks_2m && c8.cont_64k==c6.cont_64k && c8.pages_4k==c6.pages_4k+513);
+    const unsigned fp3=rig.flush_pages,fa4=rig.flush_all;
+    rig.space.release(&rh);
+    CHECK(rig.flush_all==fa4+1 && rig.flush_pages==fp3);
+
+    mem513.release();
+    mem64k.release();
+    other2m.release();
+    mem2m.release();
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -1478,6 +1607,7 @@ int main()
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();
     waiting();polledFence();sharedEvents();sharedEventWaits();sharedEventRefused();sharedEventRace();sharedEventAbandoned();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
+    superpages();
     HostShutdown();
     if(!failures)std::puts("gpu device: ok");
     return failures!=0;

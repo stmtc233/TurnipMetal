@@ -28,8 +28,8 @@ public:
     IOReturn prepare(const GpuSpaceConfig &,uint64_t *root);
     IOReturn attach(const GpuWalker &);
 
-    /* The lowest free addresses of the pool, 64 KiB aligned and never across a 4 GiB line, which the firmware cannot fetch over. Refused
-     * when less than kept would be left. */
+    /* The lowest free addresses of the pool, 64 KiB aligned (2 MiB aligned for bytes >= 2 MiB) and never across a 4 GiB line,
+     * which the firmware cannot fetch over. Refused when less than kept would be left. */
     IOReturn reserve(GpuRange *,uint64_t bytes,uint64_t kept=0);
     IOReturn reserveAt(GpuRange *,uint64_t iova,uint64_t bytes);
     IOReturn map(GpuRange *,const GpuMemory &,GpuAccess);
@@ -48,7 +48,8 @@ public:
 
     bool readable(uint32_t owner,uint64_t iova,uint64_t bytes);
     uint32_t ownerAt(uint64_t iova);
-    uint64_t tableBytes() const {return uint64_t(space_.counters.table_pages)*GpuPageSize;}
+    uint64_t tableBytes() const {GpuHeld held(lock_);return uint64_t(space_.counters.table_pages)*GpuPageSize;}
+    ArmSmmu4KPagedCounters counters() const {GpuHeld held(lock_);return space_.counters;}
     size_t rangeCount() const {return count_;}
     /* For the log: what becomes of a write to a hollow range. */
     const char *hollowWrites() const {return !nothing_.wired()?"none yet":nothing_access_.permissions&ArmSmmu4KWrite?"lost":"a fault each";}
@@ -57,7 +58,8 @@ public:
 private:
     enum : size_t {MaxChunks=256};
     struct Chunk {uint64_t physical;unsigned char *cpu;size_t bytes;GpuMemory memory;};
-    GpuMutex lock_,grow_;
+    mutable GpuMutex lock_;
+    GpuMutex grow_;
     GpuSpaceConfig config_{};
     ArmSmmu4KPagedSpace space_{};
     GpuRange **ranges_=nullptr;                        /* by address */
@@ -76,10 +78,10 @@ private:
     IOReturn insert(GpuRange *,size_t at);
     IOReturn grow(size_t pages);
     IOReturn addChunk(size_t bytes);
-    IOReturn put(uint64_t iova,uint64_t bytes,const ArmSmmu4KPagedRuns &,const ArmSmmu4KPagedAttrs &,uint64_t *done);
-    IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess);
+    IOReturn put(uint64_t iova,uint64_t bytes,const ArmSmmu4KPagedRuns &,const ArmSmmu4KPagedAttrs &,unsigned allow_large,uint64_t *done);
+    IOReturn mapRuns(GpuRange *,const ArmSmmu4KPagedRuns &,GpuAccess,unsigned allow_large);
     void cut(const GpuRange *,const GpuBindRange *pieces,unsigned count);
-    bool flush(uint64_t iova,uint64_t bytes);
+    bool flush(uint64_t iova,uint64_t bytes,bool all);
     void fail();
     static int tableAllocate(void *,uint64_t *,volatile uint64_t **);
     static void tableRelease(void *,uint64_t,volatile uint64_t *);

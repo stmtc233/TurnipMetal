@@ -18,15 +18,33 @@ inline int failures;
 
 class GpuModel {
 protected:
-    struct Leaf {uint64_t physical=0;bool writable=false;};
+    struct Leaf {uint64_t physical=0;bool writable=false;bool block=false;};
     std::map<uint64_t,Leaf> tlb_;                      /* by page */
     uint64_t root_=0,discarded_=0;                     /* discarded_: the page the SMMU keeps writes from */
     Leaf walk(uint64_t iova) const
     {
-        const uint64_t *at=leaf(iova);
-        return at && (*at&3)==3?Leaf{*at&UINT64_C(0xfffffff000),!(*at&0x80)}:Leaf{};
+        uint64_t table=root_;
+        for(unsigned level=1;level<=3;++level) {
+            auto *cpu=reinterpret_cast<uint64_t *>(ram.at(table));
+            if(!cpu)return {};
+            const uint64_t entry=cpu[(iova>>(39-9*level)&511)];
+            if(level==2 && (entry&3)==1)
+                return {(entry&UINT64_C(0x0000ffffffe00000))+(iova&UINT64_C(0x1ff000)),!(entry&0x80),true};
+            if(level<3) {
+                if((entry&3)!=3)return {};
+                table=entry&UINT64_C(0x0000fffffffff000);
+            } else {
+                return (entry&3)==3?Leaf{(entry&UINT64_C(0x0000fffffffff000)),!(entry&0x80),false}:Leaf{};
+            }
+        }
+        return {};
     }
-    void flushPage(uint64_t page) {tlb_.erase(page);if(walk(page).physical)flushed_mapped.push_back(page);}
+    void flushPage(uint64_t page)
+    {
+        if(const auto it=tlb_.find(page);it!=tlb_.end() && !it->second.block)tlb_.erase(it);
+        if(walk(page).physical)flushed_mapped.push_back(page);
+    }
+    void flushAll() {tlb_.clear();}
     IOReturn discard(uint64_t physical)
     {
         CHECK(!asleep && !discarded_);
@@ -79,8 +97,9 @@ public:
             auto *cpu=reinterpret_cast<uint64_t *>(ram.at(table));
             if(!cpu)return nullptr;
             entry=cpu+(iova>>(39-9*level)&511);
+            if(level==2 && (entry[0]&3)==1)return entry;
             if(level<3 && (*entry&3)!=3)return nullptr;
-            table=*entry&UINT64_C(0xfffffff000);
+            table=*entry&UINT64_C(0x0000fffffffff000);
         }
         return entry;
     }

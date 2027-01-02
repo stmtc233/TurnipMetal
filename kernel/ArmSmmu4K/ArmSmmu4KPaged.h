@@ -6,7 +6,8 @@
 extern "C" {
 #endif
 /* On-demand native4K stage-1 tables for one TTBR0 address space: the same format and leaf bits as ArmSmmu4KBuild and the live
- * kit (LPAE, 4 KiB granule, 4 KiB level-3 leaves only, table descriptors PA|3, MAIR index 0 NC / 1 WB), but no fixed topology:
+ * kit (LPAE, 4 KiB granule, 2 MiB level-2 block descriptors, 64 KiB contiguous level-3 PTEs, and 4 KiB level-3 leaves, table
+ * descriptors PA|3, MAIR index 0 NC / 1 WB), but no fixed topology:
  * a table page is taken from an injected page allocator when a map first needs it and handed back once it is empty, so a space
  * costs table pages for what it maps, not for its aperture. The tables are the only per-page record (no copy of the physical
  * spans); a mapping's own record (iova, bytes, attributes) is the caller's.
@@ -66,7 +67,8 @@ typedef struct {
 typedef struct {uint64_t head,tail;size_t pages;} ArmSmmu4KPagedReservation;
 typedef struct {
     uint64_t table_pages,table_pages_peak,level_pages[4];   /* owned tables linked (root included, shared slots not) */
-    uint64_t leaves,leaves_peak;                            /* valid leaves this space wrote */
+    uint64_t leaves,leaves_peak;                            /* valid 4 KiB pages covered by this space */
+    uint64_t blocks_2m,cont_64k,pages_4k,blocked_l3;        /* live descriptor breakdown and L2 slots blocked by an existing L3 table */
     uint64_t retired_pending;                               /* unlinked, waiting for Release */
     uint64_t maps,unmaps,trims,refusals,rollbacks;
     uint64_t reserved,allocations,allocation_failures,cancelled,released;
@@ -109,6 +111,8 @@ typedef struct {
 /* The leaf descriptor for a page at physical (AF, nG, PXN/UXN unless Execute, AP[1] unless
  * Privileged, AP[2] unless Write, SH, AttrIndx 1 for write-back). Attributes are not validated here. */
 uint64_t ArmSmmu4KPagedLeaf(const ArmSmmu4KPagedAttrs *,uint64_t physical);
+/* The level-2 2 MiB block descriptor for a 2 MiB aligned physical address with the same attributes. */
+uint64_t ArmSmmu4KPagedBlock(const ArmSmmu4KPagedAttrs *,uint64_t physical);
 /* An empty space: one zeroed, published root page. The space must be zero-initialized. Capacity when the allocator refuses. */
 ArmSmmu4KStatus ArmSmmu4KPagedInit(ArmSmmu4KPagedSpace *,const ArmSmmu4KPagedConfig *,const ArmSmmu4KPagedPages *);
 /* The table pages a map of [iova, iova + bytes) can need at most whatever is mapped (its whole subtree missing). */
@@ -125,6 +129,9 @@ ArmSmmu4KStatus ArmSmmu4KPagedMap(ArmSmmu4KPagedSpace *,ArmSmmu4KPagedReservatio
  * count after a successful check. A short pool returns Capacity before allocating, writing tables or reading any run. */
 ArmSmmu4KStatus ArmSmmu4KPagedMapFromPool(ArmSmmu4KPagedSpace *,size_t *pages,uint64_t iova,uint64_t bytes,
     const ArmSmmu4KPagedRuns *,const ArmSmmu4KPagedAttrs *,ArmSmmu4KPagedPlan *);
+/* As MapFromPool, but controls whether 2 MiB L2 blocks and 64 KiB contiguous L3 PTEs may be used (0 forces 4 KiB L3 leaves only). */
+ArmSmmu4KStatus ArmSmmu4KPagedMapFromPoolFlags(ArmSmmu4KPagedSpace *,size_t *pages,uint64_t iova,uint64_t bytes,
+    const ArmSmmu4KPagedRuns *,const ArmSmmu4KPagedAttrs *,unsigned allow_large,ArmSmmu4KPagedPlan *);
 /* Unmap an exactly mapped range (StateMismatch before any write when a leaf is invalid or, with expect, has other attribute bits).
  * Up to capacity emptied tables are unlinked into retired (physical addresses). */
 ArmSmmu4KStatus ArmSmmu4KPagedUnmap(ArmSmmu4KPagedSpace *,uint64_t iova,uint64_t bytes,const ArmSmmu4KPagedAttrs *expect,
