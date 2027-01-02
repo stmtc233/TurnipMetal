@@ -144,10 +144,10 @@ static void largeAllocationsAreTheKernels(Queue *queue) {
 
 static void whatIsKeptIsUsedAgain(Queue *queue) {
     constexpr VkDeviceSize page = 16 << 10, piece = 1 << 20;
-    const Allocation a = allocation(piece + 1), b = allocation(piece + 5 * page, Storage::Private), c = allocation(piece, Storage::Cached);
-    CHECK(a.bytes == piece + page && fake::find(a.address)->bytes == a.bytes && !b.contents);
+    const Allocation a = allocation(piece + 1), b = allocation(piece + 5 * page), c = allocation(piece, Storage::Cached);
+    CHECK(a.bytes == piece + page && fake::find(a.address)->bytes == a.bytes && b.contents);
     memset(a.contents, 1, a.bytes);
-    memset(fake::find(b.address)->memory, 1, b.bytes);
+    memset(b.contents, 1, b.bytes);
     fake::finishAtOnce(false);
     VkCommandBuffer buffer = commands();
     CHECK(run(queue, buffer));
@@ -158,14 +158,16 @@ static void whatIsKeptIsUsedAgain(Queue *queue) {
     CHECK(early.address != a.address && early.address != b.address);
     fake::finish(1);
     unsigned made = fake::calls[GpuMethodBoCreate];
-    const Allocation best = allocation(piece, Storage::Private), next = allocation(piece);
-    CHECK(best.address == a.address && best.bytes == a.bytes && !best.contents);
+    const Allocation best = allocation(piece), next = allocation(piece);
+    CHECK(best.address == a.address && best.bytes == a.bytes && zeroed(best));
     CHECK(next.address == b.address && zeroed(next) && fake::calls[GpuMethodBoCreate] == made);
-    const char *memory = fake::find(best.address)->memory;
-    CHECK(std::all_of(memory, memory + best.bytes, [](char byte) { return !byte; }));
     const Allocation smaller = allocation(piece - 9 * page, Storage::Cached);           // of 55 pages: 64 are too many
     const Allocation fits = allocation(piece - 7 * page, Storage::Cached);
     CHECK(smaller.address != c.address && fits.address == c.address);
+
+    // Private allocations >= 64 KiB stay GpuBoNoCpu and are never placed in Kept.
+    const Allocation priv = allocation(piece, Storage::Private);
+    CHECK(!priv.contents && fake::find(priv.address)->flags == GpuBoNoCpu && !keep(device, priv));
 
     CHECK(!keep(device, allocation(33 << 20)) && !keep(device, allocation(100)));
     const uint64_t before = fake::liveBytes();

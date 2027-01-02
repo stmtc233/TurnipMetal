@@ -29,6 +29,8 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *io,uint64_t cont
     unsigned budget)
 {
     if(!valid(io,context_offset,asid,budget) || ((iova|bytes)&4095) || !bytes || bytes/4096>ArmSmmu4KTlbPageLimit)return ArmSmmu4KArgument;
+    /* A 2 MiB (512-page) range may remove a level-2 block descriptor: invalidate the full ASID instead of leaf-only TLBIVAL. */
+    if(bytes==(uint64_t)ArmSmmu4KTlbPageLimit*4096)return ArmSmmu4KSyncContextTlb(io,context_offset,asid,budget);
     const size_t cb=(size_t)context_offset;
     if(io->barrier(io->cookie))return ArmSmmu4KIoError;
     /* TLBIVAL, AArch64 format: VA[55:12] in bits 43:0, the ASID in bits 63:48. */

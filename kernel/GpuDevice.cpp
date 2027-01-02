@@ -11,6 +11,8 @@ IOReturn GpuDevice::start(const GpuDeviceConfig &config)
     if(!pages_.init() || !lock_.init() || !scheduler_.init(config.rings) || !(sweeper_=GpuCallAllocate(sweepCall,this)) ||
         !(worker_=GpuCallAllocate(workCall,this)) || !(binder_=GpuCallAllocate(bindCall,this)))
         return kIOReturnNoMemory;
+    const IOReturn pool_status=pool_.start(config.output_bits,config.info.budget_bytes,this,reservePoolBudget,releasePoolBudget);
+    if(pool_status)return pool_status;
     __atomic_store_n(&started_,true,__ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
@@ -730,14 +732,27 @@ size_t GpuDevice::describe(char *out,size_t size)
     };
     out[0]=0;
     if(!started_)return 0;
+    const ArmSmmu4KPagedCounters sc=config_.space->counters();
+    const GpuHugePoolStats ps=pool_.stats();
     GpuHeld held(lock_);
     unsigned surfaces=0,wired=0;
     for(const GpuSurface *s=surfaces_;s;s=s->next) {++surfaces;wired+=s->pages==GpuSurfacePages::Wired;}
     line("wired %llu MiB of %llu, surfaces %u wired %u %llu MiB, tables %llu KiB, writes to unbound pages: %s, faults %u%s\n",
         static_cast<unsigned long long>(wired_>>20),static_cast<unsigned long long>(config_.info.budget_bytes>>20),surfaces,wired,
-        static_cast<unsigned long long>(surface_bytes_>>20),static_cast<unsigned long long>(config_.space->tableBytes()>>10),
+        static_cast<unsigned long long>(surface_bytes_>>20),static_cast<unsigned long long>((uint64_t(sc.table_pages)*GpuPageSize)>>10),
         config_.space->hollowWrites(),faults_,
         lost_?", LOST":"");
+    line("smmu: 2M %llu (%llu MiB), 64K %llu (%llu MiB), 4K %llu (%llu MiB), blocked_l3 %llu\n",
+        static_cast<unsigned long long>(sc.blocks_2m),static_cast<unsigned long long>(sc.blocks_2m*2),
+        static_cast<unsigned long long>(sc.cont_64k),static_cast<unsigned long long>(sc.cont_64k>>4),
+        static_cast<unsigned long long>(sc.pages_4k),static_cast<unsigned long long>(sc.pages_4k>>8),
+        static_cast<unsigned long long>(sc.blocked_l3));
+    line("pool2m: total %zu MiB, clean %zu MiB, dirty %zu MiB, lent %zu MiB, quar %zu MiB, hits %llu, misses %llu\n",
+        ps.total_2m*2,ps.clean_2m*2,ps.dirty_2m*2,ps.lent_2m*2,ps.quarantined_2m*2,
+        static_cast<unsigned long long>(ps.hits_2m),static_cast<unsigned long long>(ps.misses_2m));
+    line("pool64k: total %zu KiB, clean %zu KiB, dirty %zu KiB, lent %zu KiB, quar %zu KiB, hits %llu, misses %llu\n",
+        ps.total_64k*64,ps.clean_64k*64,ps.dirty_64k*64,ps.lent_64k*64,ps.quarantined_64k*64,
+        static_cast<unsigned long long>(ps.hits_64k),static_cast<unsigned long long>(ps.misses_64k));
     const auto times=[&](const char *what,GpuTimes &t) {
         const uint32_t *n=t.counts;
         line("%s: %u under 50 us, %u under 200, %u under 1000, %u under 5000, %u longer; longest since the last look %u us\n",what,n[0],n[1],n[2],

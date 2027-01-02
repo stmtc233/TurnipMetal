@@ -18,6 +18,20 @@ uint64_t GpuDevice::keptLocked() const
     for(const GpuConnection *c=connections_;c;c=c->next)if(c->render_server)has+=c->bytes;
     return has<config_.render_reserve?config_.render_reserve-has:0;
 }
+bool GpuDevice::reservePoolBudget(void *ctx,uint64_t bytes)
+{
+    auto *self=static_cast<GpuDevice *>(ctx);
+    GpuHeld held(self->lock_);
+    if(self->wired_+bytes+self->keptLocked()>self->config_.info.budget_bytes)return false;
+    self->wired_+=bytes;
+    return true;
+}
+void GpuDevice::releasePoolBudget(void *ctx,uint64_t bytes)
+{
+    auto *self=static_cast<GpuDevice *>(ctx);
+    GpuHeld held(self->lock_);
+    self->wired_-=bytes;
+}
 IOReturn GpuDevice::charge(uint64_t bytes,bool render_server)
 {
     for(bool last=false;;) {
@@ -54,7 +68,10 @@ IOReturn GpuDevice::back(GpuBuffer *b)
     IOReturn status=b->memory.wired()?kIOReturnSuccess:b->memory.wire();
     if(!status && (status=config_.space->map(&b->range,b->memory,b->access)))b->memory.unwire();
     GpuHeld held(lock_);
-    if(status)wired_-=b->memory.bytes();else b->owner->bytes+=b->memory.bytes();
+    if(status || b->memory.hasPooledBacking()) {
+        if(b->charged_wired) {wired_-=b->memory.bytes();b->charged_wired=false;}
+    }
+    if(!status)b->owner->bytes+=b->memory.bytes();
     return status;
 }
 void GpuDevice::unback(GpuBuffer *b)
@@ -62,7 +79,8 @@ void GpuDevice::unback(GpuBuffer *b)
     config_.space->unmap(&b->range);
     b->memory.unwire();
     GpuHeld held(lock_);
-    wired_-=b->memory.bytes();b->owner->bytes-=b->memory.bytes();
+    if(b->charged_wired) {wired_-=b->memory.bytes();b->charged_wired=false;}
+    b->owner->bytes-=b->memory.bytes();
 }
 /* Addresses without pages. */
 IOReturn GpuDevice::hollow(GpuBuffer *b,uint64_t bytes,uint64_t kept)
@@ -140,7 +158,9 @@ IOReturn GpuDevice::createBo(GpuConnection *c,void *task,const GpuBoCreate &requ
     if(lost())return kIOReturnNotResponding;
     const uint64_t bytes=pageUp(request.bytes);
     const bool backed=!(request.flags&(GpuBoUnbacked|GpuBoSparse)),cached=!made || request.flags&GpuBoCached;
-    const uint64_t charged=sparse?GpuBuffer::sparseBytes(bytes):backed?bytes:0,kept=c->render_server?0:RenderAddresses;
+    const bool use_pool=made && backed && (request.flags&GpuBoNoCpu) && bytes>=GpuHugePool::SubBytes;
+    const uint64_t kept=c->render_server?0:RenderAddresses;
+    uint64_t charged=sparse?GpuBuffer::sparseBytes(bytes):0;
     IOReturn status=charged?charge(charged,c->render_server):kIOReturnSuccess;
     if(status)return status;
     GpuBuffer *b=newBuffer(c);
@@ -149,11 +169,17 @@ IOReturn GpuDevice::createBo(GpuConnection *c,void *task,const GpuBoCreate &requ
     else {
         b->made=made;
         b->access={ArmSmmu4KRead|(request.flags&GpuBoGpuReadOnly?0u:unsigned(ArmSmmu4KWrite)),cached};
-        status=made?b->memory.create(bytes,config_.output_bits,cached):b->memory.importTask(task,request.object,bytes,config_.output_bits);
-        if(!status)status=config_.space->reserve(&b->range,bytes,kept);
+        status=made?b->memory.create(bytes,config_.output_bits,cached,use_pool?&pool_:nullptr):
+            b->memory.importTask(task,request.object,bytes,config_.output_bits);
+        if(!status && use_pool)b->memory.wireFromPool();
+        if(!status && backed && !b->memory.hasPooledBacking()) {
+            status=charge(bytes,c->render_server);
+            if(!status) {charged=bytes;b->charged_wired=true;}
+        }
+        if(!status)status=config_.space->reserve(&b->range,bytes,kept,b->memory.hasPooledBacking() && bytes>=GpuHugePool::ChunkBytes);
     }
     if(status) {
-        if(charged)refund(charged);
+        if(charged) {refund(charged);if(b)b->charged_wired=false;}
     } else if(backed)status=back(b);
     else if(!sparse)b->wanted=b->applied=GpuPurge::Empty;
     if(!status && made && !(request.flags&(GpuBoNoCpu|GpuBoSparse)) &&
@@ -194,24 +220,31 @@ IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32
         charged=missing;missing=0;status=kIOReturnSuccess;
         GpuHeld pages(pages_);                         /* no buffer goes away and no state is applied meanwhile */
         GpuBuffer *b;
+        bool try_pool=false;
         {
             GpuHeld held(lock_);
             b=buffer();
             if(!b)status=kIOReturnBadArgument;
             else if(state!=GpuPurge::Keep && b->kept) {status=kIOReturnBusy;b=nullptr;}
-            else if(state==GpuPurge::Keep && b->applied!=GpuPurge::Keep && !charged)missing=b->memory.bytes();
+            else if(state==GpuPurge::Keep && b->applied!=GpuPurge::Keep && !charged)try_pool=true;
             else {
                 *before=uint32_t(b->wanted);
                 b->wanted=state;
                 if(state!=GpuPurge::Keep && b->applied==GpuPurge::Keep)whenIdleLocked(b,c->last);
             }
         }
+        if(try_pool) {
+            if(!b->memory.wireFromPool()) {missing=b->memory.bytes();continue;}
+            GpuHeld held(lock_);
+            *before=uint32_t(b->wanted);
+            b->wanted=state;
+        }
         if(missing || !b || b->applied==GpuPurge::Keep)continue;
         if(b->memory.purge(state)==GpuPurge::Empty)*before=GpuBoEmpty;
         if(state!=GpuPurge::Keep)b->applied=state;
         else {
+            if(charged) {b->charged_wired=true;charged=0;}
             status=back(b);
-            charged=0;
             if(status) {b->memory.purge(b->applied);b->wanted=b->applied;}
             else b->applied=GpuPurge::Keep;
         }

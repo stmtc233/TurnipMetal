@@ -1,10 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 #include "ArmSmmu4KPaged.h"
 #define PAGE UINT64_C(4096)
+#define CONT_64K (UINT64_C(1)<<16)
+#define BLOCK_2M (UINT64_C(1)<<21)
+#define CONT_BIT (UINT64_C(1)<<52)
 #define PA_MASK UINT64_C(0x0000fffffffff000)
 
 typedef ArmSmmu4KPagedSpace Space;
 typedef ArmSmmu4KPagedReservation Reservation;
+
+static int is_l2_block(unsigned level,uint64_t entry) {return level==2 && (entry&3u)==1u;}
 
 static int output_width(unsigned bits)
 {return bits==32 || bits==36 || bits==40 || bits==42 || bits==44 || bits==48;}
@@ -28,6 +33,10 @@ uint64_t ArmSmmu4KPagedLeaf(const ArmSmmu4KPagedAttrs *a,uint64_t physical)
     if(!(a->permissions&ArmSmmu4KWrite))attrs|=1u<<7;
     if(a->writeback)attrs|=1u<<2;
     return physical|attrs;
+}
+uint64_t ArmSmmu4KPagedBlock(const ArmSmmu4KPagedAttrs *a,uint64_t physical)
+{
+    return (ArmSmmu4KPagedLeaf(a,physical)&~UINT64_C(3))|1u;
 }
 /* A table descriptor is exactly PA|3 of a page the allocator gave. */
 static volatile uint64_t *table_at(const Space *s,uint64_t entry)
@@ -115,6 +124,7 @@ static ArmSmmu4KStatus need_walk(const Space *s,const volatile uint64_t *table,u
         const uint64_t next=(va|(span-1))+1,end=next<hi?next:hi;
         const uint64_t entry=table[index_of(s,level,va)];++*reads;
         if(!entry)*need+=missing_tables(level,va,end);
+        else if(is_l2_block(level,entry))return ArmSmmu4KOverlap;
         else {
             const volatile uint64_t *child=table_at(s,entry);
             if(!child)return ArmSmmu4KStateMismatch;
@@ -180,11 +190,12 @@ typedef struct {
     Space *s;
     Reservation *r;
     const ArmSmmu4KPagedRuns *runs;
-    uint64_t leaf_bits,offset,run_physical,run_left,remaining,output_limit;
+    uint64_t leaf_bits,block_bits,offset,run_physical,run_left,remaining,output_limit;
     uint64_t fail;   /* the first leaf not written when the commit stopped */
     size_t leaves;
+    unsigned allow_large;
 } Commit;
-static int next_physical(Commit *x,uint64_t *physical)
+static int ensure_run(Commit *x)
 {
     if(!x->run_left) {
         uint64_t p=0,b=0;
@@ -194,17 +205,34 @@ static int next_physical(Commit *x,uint64_t *physical)
         if(x->s->pages.owns && x->s->pages.owns(x->s->pages.cookie,p,b))return 1;
         x->run_physical=p;x->run_left=b;
     }
+    return 0;
+}
+static void consume_run(Commit *x,uint64_t bytes)
+{
+    x->run_physical+=bytes;x->run_left-=bytes;x->offset+=bytes;x->remaining-=bytes;
+}
+static int next_physical(Commit *x,uint64_t *physical)
+{
+    if(ensure_run(x))return 1;
     *physical=x->run_physical;
-    x->run_physical+=PAGE;x->run_left-=PAGE;x->offset+=PAGE;x->remaining-=PAGE;
+    consume_run(x,PAGE);
     return 0;
 }
 /* A new subtree that never got linked goes back to the reservation whole. */
 static void give_back(Commit *x,volatile uint64_t *table,uint64_t physical,unsigned level)
 {
     Space *s=x->s;
-    if(level<3)for(unsigned i=0;i<512;++i)if(table[i]) {
-        volatile uint64_t *child=table_at(s,table[i]);
-        if(child)give_back(x,child,table[i]&PA_MASK,level+1);
+    if(level==3) {
+        for(unsigned i=0;i<512;++i)if(table[i]) {
+            if(table[i]&CONT_BIT) {if(!(i&15u))--s->counters.cont_64k;}
+            else --s->counters.pages_4k;
+        }
+    } else {
+        for(unsigned i=0;i<512;++i)if(table[i]) {
+            if(is_l2_block(level,table[i])) {--s->counters.blocks_2m;continue;}
+            volatile uint64_t *child=table_at(s,table[i]);
+            if(child)give_back(x,child,table[i]&PA_MASK,level+1);
+        }
     }
     count_drop(s,level);reservation_push_front(x->r,physical,table);
 }
@@ -217,10 +245,20 @@ static ArmSmmu4KStatus commit_walk(Commit *x,volatile uint64_t *table,unsigned l
     int wrote=0;
     if(level==3) {
         const unsigned first=index_of(s,3,lo),last=index_of(s,3,hi-1);
-        for(unsigned i=first;i<=last;++i) {
+        for(unsigned i=first;i<=last;) {
+            if(x->allow_large && (i&15u)==0 && i+15u<=last) {
+                if(ensure_run(x)) {x->fail=lo+(uint64_t)(i-first)*PAGE;status=ArmSmmu4KBadRange;break;}
+                if(x->run_left>=CONT_64K && !(x->run_physical&(CONT_64K-1))) {
+                    const uint64_t base=x->run_physical;
+                    for(unsigned k=0;k<16;++k)table[i+k]=(base+(uint64_t)k*PAGE)|x->leaf_bits|CONT_BIT;
+                    consume_run(x,CONT_64K);
+                    s->counters.descriptor_writes+=16;x->leaves+=16;++s->counters.cont_64k;wrote=1;i+=16;
+                    continue;
+                }
+            }
             uint64_t physical;
             if(next_physical(x,&physical)) {x->fail=lo+(uint64_t)(i-first)*PAGE;status=ArmSmmu4KBadRange;break;}
-            table[i]=physical|x->leaf_bits;++s->counters.descriptor_writes;++x->leaves;wrote=1;
+            table[i]=physical|x->leaf_bits;++s->counters.descriptor_writes;++x->leaves;++s->counters.pages_4k;wrote=1;++i;
         }
     } else {
         const uint64_t span=UINT64_C(1)<<shift_of(level);
@@ -228,12 +266,28 @@ static ArmSmmu4KStatus commit_walk(Commit *x,volatile uint64_t *table,unsigned l
             const uint64_t next=(va|(span-1))+1,end=next<hi?next:hi;
             const unsigned index=index_of(s,level,va);
             const uint64_t entry=table[index];++s->counters.descriptor_reads;
+            const int full_2m=level==2 && x->allow_large && !(va&(BLOCK_2M-1)) && end-va==BLOCK_2M;
             if(entry) {
+                if(is_l2_block(level,entry)) {x->fail=va;status=ArmSmmu4KStateMismatch;break;}
+                if(full_2m) {
+                    if(ensure_run(x)) {x->fail=va;status=ArmSmmu4KBadRange;break;}
+                    if(x->run_left>=BLOCK_2M && !(x->run_physical&(BLOCK_2M-1)))++s->counters.blocked_l3;
+                }
                 volatile uint64_t *child=table_at(s,entry);
                 if(!child) {x->fail=va;status=ArmSmmu4KStateMismatch;break;}
                 status=commit_walk(x,child,level+1,va,end);
                 if(status)break;
             } else {
+                if(full_2m) {
+                    if(ensure_run(x)) {x->fail=va;status=ArmSmmu4KBadRange;break;}
+                    if(x->run_left>=BLOCK_2M && !(x->run_physical&(BLOCK_2M-1))) {
+                        table[index]=x->run_physical|x->block_bits;
+                        consume_run(x,BLOCK_2M);
+                        ++s->counters.descriptor_writes;x->leaves+=512;++s->counters.blocks_2m;wrote=1;
+                        va=end;
+                        continue;
+                    }
+                }
                 uint64_t physical;
                 volatile uint64_t *child=reservation_pop(s,x->r,&physical);
                 if(!child) {x->fail=va;status=ArmSmmu4KStateMismatch;break;}
@@ -255,13 +309,20 @@ static ArmSmmu4KStatus clear_leaves(Space *s,volatile uint64_t *table,unsigned l
     int wrote=0;
     if(level==3) {
         for(unsigned i=index_of(s,3,lo),last=index_of(s,3,hi-1);i<=last;++i)
-            if(table[i]) {table[i]=0;++s->counters.descriptor_writes;wrote=1;}
+            if(table[i]) {
+                if(table[i]&CONT_BIT) {if(!(i&15u))--s->counters.cont_64k;}
+                else --s->counters.pages_4k;
+                table[i]=0;++s->counters.descriptor_writes;wrote=1;
+            }
     } else {
         const uint64_t span=UINT64_C(1)<<shift_of(level);
         for(uint64_t va=lo;va<hi;) {
             const uint64_t next=(va|(span-1))+1,end=next<hi?next:hi;
-            const uint64_t entry=table[index_of(s,level,va)];
-            if(entry) {
+            const unsigned index=index_of(s,level,va);
+            const uint64_t entry=table[index];
+            if(is_l2_block(level,entry)) {
+                table[index]=0;--s->counters.blocks_2m;++s->counters.descriptor_writes;wrote=1;
+            } else if(entry) {
                 volatile uint64_t *child=table_at(s,entry);
                 if(!child)return ArmSmmu4KStateMismatch;
                 const ArmSmmu4KStatus status=clear_leaves(s,child,level+1,va,end);
@@ -273,7 +334,7 @@ static ArmSmmu4KStatus clear_leaves(Space *s,volatile uint64_t *table,unsigned l
     return wrote && publish(s,table)?ArmSmmu4KIoError:ArmSmmu4KSuccess;
 }
 static ArmSmmu4KStatus map_pages(Space *s,Reservation *r,size_t *pool,uint64_t iova,uint64_t bytes,
-    const ArmSmmu4KPagedRuns *runs,const ArmSmmu4KPagedAttrs *attrs,ArmSmmu4KPagedPlan *plan)
+    const ArmSmmu4KPagedRuns *runs,const ArmSmmu4KPagedAttrs *attrs,unsigned allow_large,ArmSmmu4KPagedPlan *plan)
 {
     if(!plan)return ArmSmmu4KArgument;
     *plan=(ArmSmmu4KPagedPlan){0};
@@ -293,7 +354,8 @@ static ArmSmmu4KStatus map_pages(Space *s,Reservation *r,size_t *pool,uint64_t i
         if(status)return status;
     } else if(need>r->pages) {++s->counters.refusals;return ArmSmmu4KCapacity;}
     const uint64_t tables_before=s->counters.table_pages;
-    Commit x={s,r,runs,ArmSmmu4KPagedLeaf(attrs,0),0,0,0,bytes,UINT64_C(1)<<s->config.output_bits,iova,0};
+    Commit x={s,r,runs,ArmSmmu4KPagedLeaf(attrs,0),ArmSmmu4KPagedBlock(attrs,0),0,0,0,bytes,
+        UINT64_C(1)<<s->config.output_bits,iova,0,allow_large?1u:0u};
     status=commit_walk(&x,s->root,s->start_level,iova,iova+bytes);
     ++s->generation;
     plan->tables_new=(size_t)(s->counters.table_pages-tables_before);
@@ -316,24 +378,32 @@ static ArmSmmu4KStatus map_pages(Space *s,Reservation *r,size_t *pool,uint64_t i
 ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t bytes,
     const ArmSmmu4KPagedRuns *runs,const ArmSmmu4KPagedAttrs *attrs,ArmSmmu4KPagedPlan *plan)
 {
-    return map_pages(s,r,0,iova,bytes,runs,attrs,plan);
+    return map_pages(s,r,0,iova,bytes,runs,attrs,1,plan);
+}
+ArmSmmu4KStatus ArmSmmu4KPagedMapFromPoolFlags(Space *s,size_t *pages,uint64_t iova,uint64_t bytes,
+    const ArmSmmu4KPagedRuns *runs,const ArmSmmu4KPagedAttrs *attrs,unsigned allow_large,ArmSmmu4KPagedPlan *plan)
+{
+    if(!pages)return ArmSmmu4KArgument;
+    Reservation tables={0};
+    const ArmSmmu4KStatus status=map_pages(s,&tables,pages,iova,bytes,runs,attrs,allow_large,plan);
+    ArmSmmu4KPagedCancel(s,&tables);
+    return status;
 }
 ArmSmmu4KStatus ArmSmmu4KPagedMapFromPool(Space *s,size_t *pages,uint64_t iova,uint64_t bytes,
     const ArmSmmu4KPagedRuns *runs,const ArmSmmu4KPagedAttrs *attrs,ArmSmmu4KPagedPlan *plan)
 {
-    if(!pages)return ArmSmmu4KArgument;
-    Reservation tables={0};
-    const ArmSmmu4KStatus status=map_pages(s,&tables,pages,iova,bytes,runs,attrs,plan);
-    ArmSmmu4KPagedCancel(s,&tables);
-    return status;
+    return ArmSmmu4KPagedMapFromPoolFlags(s,pages,iova,bytes,runs,attrs,1,plan);
 }
 static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsigned level,uint64_t lo,uint64_t hi,
-    const ArmSmmu4KPagedAttrs *expect,uint64_t bits)
+    const ArmSmmu4KPagedAttrs *expect,uint64_t bits,uint64_t block_bits)
 {
     if(level==3) {
-        for(unsigned i=index_of(s,3,lo),last=index_of(s,3,hi-1);i<=last;++i) {
+        const unsigned first=index_of(s,3,lo),last=index_of(s,3,hi-1);
+        for(unsigned i=first;i<=last;++i) {
             const uint64_t entry=table[i];++s->counters.descriptor_reads;
-            if((entry&3)!=3 || (expect && (entry&~PA_MASK)!=bits))return ArmSmmu4KStateMismatch;
+            if((entry&3)!=3)return ArmSmmu4KStateMismatch;
+            if((entry&CONT_BIT) && ((i&~15u)<first || (i|15u)>last))return ArmSmmu4KStateMismatch;
+            if(expect && (entry&~(PA_MASK|CONT_BIT))!=bits)return ArmSmmu4KStateMismatch;
         }
         return ArmSmmu4KSuccess;
     }
@@ -341,15 +411,21 @@ static ArmSmmu4KStatus check_walk(Space *s,const volatile uint64_t *table,unsign
     for(uint64_t va=lo;va<hi;) {
         const uint64_t next=(va|(span-1))+1,end=next<hi?next:hi;
         const uint64_t entry=table[index_of(s,level,va)];++s->counters.descriptor_reads;
+        if(is_l2_block(level,entry)) {
+            if((va&(BLOCK_2M-1)) || end-va!=BLOCK_2M)return ArmSmmu4KStateMismatch;
+            if(expect && (entry&~PA_MASK)!=block_bits)return ArmSmmu4KStateMismatch;
+            va=end;
+            continue;
+        }
         const volatile uint64_t *child=entry?table_at(s,entry):0;
         if(!child)return ArmSmmu4KStateMismatch;
-        const ArmSmmu4KStatus status=check_walk(s,child,level+1,va,end,expect,bits);
+        const ArmSmmu4KStatus status=check_walk(s,child,level+1,va,end,expect,bits,block_bits);
         if(status)return status;
         va=end;
     }
     return ArmSmmu4KSuccess;
 }
-typedef struct {uint64_t *retired;size_t capacity,count,kept,leaves;} Retire;
+typedef struct {uint64_t *retired;size_t capacity,count,kept,leaves;int had_block;} Retire;
 static int table_empty(Space *s,const volatile uint64_t *table)
 {
     for(unsigned i=0;i<512;++i) {++s->counters.descriptor_reads;if(table[i])return 0;}
@@ -368,7 +444,11 @@ static ArmSmmu4KStatus unmap_walk(Space *s,volatile uint64_t *table,unsigned lev
 {
     if(level==3) {
         const unsigned first=index_of(s,3,lo),last=index_of(s,3,hi-1);
-        for(unsigned i=first;i<=last;++i) {table[i]=0;++s->counters.descriptor_writes;++x->leaves;}
+        for(unsigned i=first;i<=last;++i) {
+            if(table[i]&CONT_BIT) {if(!(i&15u))--s->counters.cont_64k;}
+            else --s->counters.pages_4k;
+            table[i]=0;++s->counters.descriptor_writes;++x->leaves;
+        }
         if(publish(s,table))return ArmSmmu4KIoError;
         *empty=(first==0 && last==511) || table_empty(s,table);
         return ArmSmmu4KSuccess;
@@ -378,7 +458,14 @@ static ArmSmmu4KStatus unmap_walk(Space *s,volatile uint64_t *table,unsigned lev
     for(uint64_t va=lo;va<hi;) {
         const uint64_t next=(va|(span-1))+1,end=next<hi?next:hi;
         const unsigned index=index_of(s,level,va);
-        volatile uint64_t *child=table_at(s,table[index]);
+        const uint64_t entry=table[index];
+        if(is_l2_block(level,entry)) {
+            table[index]=0;--s->counters.blocks_2m;++s->counters.descriptor_writes;
+            x->leaves+=512;x->had_block=1;wrote=1;
+            va=end;
+            continue;
+        }
+        volatile uint64_t *child=table_at(s,entry);
         if(!child)return ArmSmmu4KStateMismatch;
         int child_empty=0;
         const ArmSmmu4KStatus status=unmap_walk(s,child,level+1,va,end,x,&child_empty);
@@ -396,7 +483,7 @@ static void finish_plan(Space *s,ArmSmmu4KPagedPlan *plan,const Retire *x,uint64
     plan->leaves=x->leaves;plan->retired=x->count;plan->kept_empty=x->kept;
     if(x->count) {plan->kind=ArmSmmu4KPagedTlbAsid;plan->walk=1;++s->counters.plans_asid;++s->counters.plans_walk;}
     else if(!x->leaves)plan->kind=ArmSmmu4KPagedTlbNone;
-    else if(x->leaves<=ArmSmmu4KPagedTlbPageLimit) {
+    else if(!x->had_block && x->leaves<=ArmSmmu4KPagedTlbPageLimit) {
         plan->kind=ArmSmmu4KPagedTlbPages;plan->iova=iova;plan->pages=x->leaves;++s->counters.plans_pages;
     } else {plan->kind=ArmSmmu4KPagedTlbAsid;++s->counters.plans_asid;}
 }
@@ -408,9 +495,10 @@ ArmSmmu4KStatus ArmSmmu4KPagedUnmap(Space *s,uint64_t iova,uint64_t bytes,const 
     if(!s || !s->prepared || s->poisoned || (capacity && !retired) || (expect && !valid_attrs(expect)))return ArmSmmu4KArgument;
     ArmSmmu4KStatus status=check_range(s,iova,bytes);
     if(status) {++s->counters.refusals;return status;}
-    status=check_walk(s,s->root,s->start_level,iova,iova+bytes,expect,expect?ArmSmmu4KPagedLeaf(expect,0):0);
+    status=check_walk(s,s->root,s->start_level,iova,iova+bytes,expect,
+        expect?ArmSmmu4KPagedLeaf(expect,0):0,expect?ArmSmmu4KPagedBlock(expect,0):0);
     if(status) {++s->counters.refusals;return status;}
-    Retire x={retired,capacity,0,0,0};
+    Retire x={retired,capacity,0,0,0,0};
     int empty=0;
     status=unmap_walk(s,s->root,s->start_level,iova,iova+bytes,&x,&empty);
     ++s->generation;
@@ -425,7 +513,7 @@ static ArmSmmu4KStatus trim_walk(Space *s,volatile uint64_t *table,unsigned leve
     int wrote=0;
     for(unsigned i=0,n=entries_of(s,level);i<n;++i) {
         const uint64_t entry=table[i];++s->counters.descriptor_reads;
-        if(!entry || (level==s->start_level && bit(s->foreign,i)))continue;
+        if(!entry || is_l2_block(level,entry) || (level==s->start_level && bit(s->foreign,i)))continue;
         volatile uint64_t *child=table_at(s,entry);
         if(!child)return ArmSmmu4KStateMismatch;
         int child_empty=0;
@@ -442,7 +530,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedTrim(Space *s,uint64_t *retired,size_t capacity,Ar
     if(!plan)return ArmSmmu4KArgument;
     *plan=(ArmSmmu4KPagedPlan){0};
     if(!s || !s->prepared || s->poisoned || (capacity && !retired))return ArmSmmu4KArgument;
-    Retire x={retired,capacity,0,0,0};
+    Retire x={retired,capacity,0,0,0,0};
     int empty=0;
     const ArmSmmu4KStatus status=trim_walk(s,s->root,s->start_level,&x,&empty);
     ++s->generation;++s->counters.trims;
@@ -461,7 +549,7 @@ static ArmSmmu4KStatus trim_range_walk(Space *s,volatile uint64_t *table,unsigne
         const uint64_t next=(va|(span-1))+1,end=next<hi?next:hi;
         const unsigned index=index_of(s,level,va);
         const uint64_t entry=table[index];++s->counters.descriptor_reads;
-        if(entry && !(level==s->start_level && bit(s->foreign,index))) {
+        if(entry && !is_l2_block(level,entry) && !(level==s->start_level && bit(s->foreign,index))) {
             volatile uint64_t *child=table_at(s,entry);
             if(!child)return ArmSmmu4KStateMismatch;
             int child_empty=0;
@@ -482,7 +570,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedTrimRange(Space *s,uint64_t iova,uint64_t bytes,ui
     *plan=(ArmSmmu4KPagedPlan){0};
     if(!s || !s->prepared || s->poisoned || (capacity && !retired))return ArmSmmu4KArgument;
     if(!bytes || ((iova|bytes)&(PAGE-1)) || iova>=s->config.iova_end || bytes>s->config.iova_end-iova)return ArmSmmu4KBadRange;
-    Retire x={retired,capacity,0,0,0};
+    Retire x={retired,capacity,0,0,0,0};
     int empty=0;
     const ArmSmmu4KStatus status=trim_range_walk(s,s->root,s->start_level,iova,iova+bytes,&x,&empty);
     ++s->generation;++s->counters.trims;
@@ -543,6 +631,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedLookup(const Space *s,uint64_t iova,uint64_t *desc
     for(unsigned level=s->start_level;level<3;++level) {
         const uint64_t entry=table[index_of(s,level,iova)];
         if(!entry)return ArmSmmu4KSuccess;
+        if(is_l2_block(level,entry)) {*descriptor=entry;return ArmSmmu4KSuccess;}
         if(!(table=table_at(s,entry)))return ArmSmmu4KStateMismatch;
     }
     *descriptor=table[index_of(s,3,iova)];
@@ -557,7 +646,7 @@ typedef struct {
     ArmSmmu4KPagedAuditResult *r;
 } Audit;
 static int audit_bad(Audit *a,ArmSmmu4KPagedAuditWhy why,uint64_t iova) {a->r->why=why;a->r->iova=iova;return 1;}
-static int audit_leaf(Audit *a,uint64_t va,uint64_t entry)
+static int audit_leaf(Audit *a,uint64_t va,uint64_t entry,int is_block)
 {
     while(a->at<a->count && a->done*PAGE==a->records[a->at].bytes) {++a->at;a->done=0;a->run_left=0;}
     if(a->at>=a->count || va<a->records[a->at].iova)return audit_bad(a,ArmSmmu4KPagedAuditStrayLeaf,va);
@@ -570,9 +659,23 @@ static int audit_leaf(Audit *a,uint64_t va,uint64_t entry)
             return audit_bad(a,ArmSmmu4KPagedAuditRuns,va);
         a->run_physical=p;a->run_left=b;
     }
-    const uint64_t want=ArmSmmu4KPagedLeaf(&record->attrs,a->run_physical);
+    const uint64_t want=is_block?ArmSmmu4KPagedBlock(&record->attrs,a->run_physical):ArmSmmu4KPagedLeaf(&record->attrs,a->run_physical);
     a->run_physical+=PAGE;a->run_left-=PAGE;++a->done;
     return entry!=want?audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,va):0;
+}
+static int audit_cont_group(Audit *a,const volatile uint64_t *table,unsigned g,uint64_t base_va)
+{
+    const uint64_t first=table[g];
+    const uint64_t base_pa=first&PA_MASK;
+    const uint64_t attrs=first&~PA_MASK;
+    if((first&3u)!=3u || !(first&CONT_BIT) || (base_pa&(CONT_64K-1)))
+        return audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,base_va);
+    for(unsigned k=1;k<16;++k) {
+        const uint64_t e=table[g+k];
+        if((e&~PA_MASK)!=attrs || (e&PA_MASK)!=base_pa+(uint64_t)k*PAGE)
+            return audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,base_va+(uint64_t)k*PAGE);
+    }
+    return 0;
 }
 static int audit_walk(Audit *a,const volatile uint64_t *table,unsigned level,uint64_t base)
 {
@@ -584,7 +687,23 @@ static int audit_walk(Audit *a,const volatile uint64_t *table,unsigned level,uin
         ++a->r->descriptor_reads;
         if(!entry)continue;
         ++used;
-        if(level==3) {++a->r->leaves;if(audit_leaf(a,va,entry))return 1;continue;}
+        if(level==3) {
+            ++a->r->leaves;
+            if((entry&CONT_BIT) && !(i&15u) && audit_cont_group(a,table,i,va))return 1;
+            if((entry&CONT_BIT) && (i&15u) && !(table[i&~15u]&CONT_BIT))
+                return audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,va);
+            if(audit_leaf(a,va,entry&~CONT_BIT,0))return 1;
+            continue;
+        }
+        if(is_l2_block(level,entry)) {
+            const uint64_t block_pa=entry&PA_MASK;
+            if(block_pa&(BLOCK_2M-1))return audit_bad(a,ArmSmmu4KPagedAuditWrongLeaf,va);
+            for(unsigned k=0;k<512;++k) {
+                ++a->r->leaves;
+                if(audit_leaf(a,va+(uint64_t)k*PAGE,(entry&~PA_MASK)|(block_pa+(uint64_t)k*PAGE),1))return 1;
+            }
+            continue;
+        }
         if(level==s->start_level && bit(s->foreign,i)) {
             if(entry!=((entry&PA_MASK)|3u))return audit_bad(a,ArmSmmu4KPagedAuditBadTable,va);
             continue;
@@ -624,7 +743,7 @@ static void free_walk(Space *s,volatile uint64_t *table,unsigned level,uint64_t 
         const uint64_t entry=table[i];
         if(!entry)continue;
         table[i]=0;
-        if(level==s->start_level && bit(s->foreign,i))continue;
+        if(is_l2_block(level,entry) || (level==s->start_level && bit(s->foreign,i)))continue;
         volatile uint64_t *child=table_at(s,entry);
         if(child)free_walk(s,child,level+1,entry&PA_MASK);
     }

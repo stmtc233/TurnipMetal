@@ -57,8 +57,9 @@ static tu_device_memory *takeKept(Device *d, VkDeviceSize bytes, uint32_t type) 
 
 static bool allocateWhole(Device *d, VkDeviceSize bytes, Storage storage, Allocation *out) {
     bytes = align64(bytes, kernelPage);
-    // The CPU zeroes what is used again, so it gets to see private memory too.
-    const bool keeps = storage != Storage::Memoryless && bytes <= largestKept;
+    // The CPU zeroes what is used again, so smaller shared buffers are kept; private memory >= 64 KiB stays
+    // GpuBoNoCpu so the kernel can back it from the 2 MiB / 64 KiB superpage pools.
+    const bool keeps = storage != Storage::Memoryless && !(storage == Storage::Private && bytes >= (64u << 10)) && bytes <= largestKept;
     const auto &types = state(d).tu->physical_device->memory;
     const auto wanted = properties(keeps && storage == Storage::Private ? Storage::Shared : storage);
     const uint32_t type = std::find(types.types, types.types + types.type_count, wanted) - types.types;
@@ -183,7 +184,12 @@ void free(Device *d, const Allocation &allocation) {
 }
 
 bool keep(Device *d, const Allocation &allocation) {
-    if (allocation.block || allocation.bytes > largestKept) {
+    if (allocation.block || allocation.bytes > largestKept || !allocation.memory) {
+        free(d, allocation);
+        return false;
+    }
+    tu_device_memory *memory = tu_device_memory_from_handle(allocation.memory);
+    if (!memory->bo || !memory->bo->map) {
         free(d, allocation);
         return false;
     }
@@ -191,7 +197,7 @@ bool keep(Device *d, const Allocation &allocation) {
     std::vector<tu_device_memory *> excess;            // freed without the lock
     {
         std::lock_guard lock(kept.mutex);
-        kept.pieces.push_back({tu_device_memory_from_handle(allocation.memory), {allocation.since, state(d).jobs.newest()},
+        kept.pieces.push_back({memory, {allocation.since, state(d).jobs.newest()},
                                std::chrono::steady_clock::now()});
         kept.bytes += allocation.bytes;
         while (kept.bytes > mostKept)

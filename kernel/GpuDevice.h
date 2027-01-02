@@ -53,7 +53,7 @@ struct GpuBuffer {
      * sparse ones that are this buffer's, which stays as long as there are any. */
     GpuBuffer **bound=nullptr;
     uint64_t bindings=0;
-    bool kept=false;                                   /* a job binds it, or did: it stays backed */
+    bool kept=false,charged_wired=false;               /* kept: stays backed; charged_wired: counted in GpuDevice::wired_ */
 
     void linkIdle(GpuBuffer *&list) {next=list;idle_at=&list;if(next)next->idle_at=&next;list=this;}   /* under the device lock */
     void unlinkIdle() {*idle_at=next;if(next)next->idle_at=idle_at;idle_at=nullptr;next=nullptr;}
@@ -186,6 +186,7 @@ private:
     enum : uint32_t {MaxHandles=65536,MaxIbDwords=0xfffff};   /* CP_INDIRECT_BUFFER's IB_SIZE, bits 0..19 (adreno_pm4.xml) */
     static constexpr uint64_t RenderAddresses=UINT64_C(64)<<30;   /* of the space's 512 GiB, what only the render server may take */
     GpuDeviceConfig config_{};
+    GpuHugePool pool_;
     /* pages_ serializes what wires buffers and what gives pages back; lock_ everything else: pages_ -> lock_ -> completion_ -> space. */
     GpuMutex pages_,lock_;
     GpuScheduler scheduler_;
@@ -219,6 +220,8 @@ private:
     void awaitLocked(GpuTimeline *,uint64_t value);
     void arm();                                        /* without lock_, after whatever may have lined jobs up */
     uint64_t keptLocked() const;                       /* what of its reserve the render server has yet to take */
+    static bool reservePoolBudget(void *,uint64_t);
+    static void releasePoolBudget(void *,uint64_t);
     IOReturn charge(uint64_t bytes,bool render_server);
     void refund(uint64_t bytes);
     GpuHandleEntry *entryLocked(GpuConnection *,uint64_t handle,unsigned kinds);

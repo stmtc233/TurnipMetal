@@ -23,7 +23,8 @@ typedef struct {unsigned slot;uint16_t sid;} ArmSmmu4KStream;
  * returns Success no translation cached for the ASID is used any more. */
 ArmSmmu4KStatus ArmSmmu4KSyncContextTlb(const ArmSmmu4KIo *,uint64_t context_offset,unsigned asid,unsigned budget);
 /* As ArmSmmu4KSyncContextTlb, but TLBIVAL of every page of [iova, iova + bytes) (4K aligned, at most ArmSmmu4KTlbPageLimit pages): an
- * unmap drops the translations it removed and keeps every other cached one, as Linux's io-pgtable unmap does. For leaf changes only. */
+ * unmap drops the translations it removed and keeps every other cached one, as Linux's io-pgtable unmap does. An exact 2 MiB
+ * (ArmSmmu4KTlbPageLimit-page) range delegates to TLBIASID because it may remove a level-2 block descriptor. */
 enum {ArmSmmu4KTlbPageLimit=512};
 ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *,uint64_t context_offset,unsigned asid,uint64_t iova,uint64_t bytes,
     unsigned budget);

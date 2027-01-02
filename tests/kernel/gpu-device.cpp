@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* What a program may rely on (gpu_abi.h), against a modelled GPU: the one in the GpuMachine.h of the include path. */
 #include "GpuRig.h"
+#include "ArmSmmu4KProgram.h"
 #include <atomic>
 #include <chrono>
 #include <list>
@@ -1470,6 +1471,67 @@ static void clocks()
     }
 }
 
+static void tlbInvalidation()
+{
+    struct MockIo {
+        unsigned tlbiasid=0,tlbival=0,tlbsync=0;
+        uint64_t last_asid=0;
+    } mock;
+    const ArmSmmu4KIo io={
+        &mock,0x1000,
+        [](void *,size_t,uint32_t *out) {*out=0;return 0;},
+        [](void *,size_t,uint64_t *out) {*out=0;return 0;},
+        [](void *cookie,size_t offset,uint32_t value) {
+            auto *m=static_cast<MockIo *>(cookie);
+            if(offset==0x100+0x610) {++m->tlbiasid;m->last_asid=value;}
+            else if(offset==0x100+0x7f0)++m->tlbsync;
+            return 0;
+        },
+        [](void *cookie,size_t offset,uint64_t) {
+            auto *m=static_cast<MockIo *>(cookie);
+            if(offset==0x100+0x620)++m->tlbival;
+            return 0;
+        },
+        [](void *) {return 0;},
+    };
+    CHECK(ArmSmmu4KSyncContextTlbPages(&io,0x100,7,0x200000,511*UINT64_C(4096),4)==ArmSmmu4KSuccess);
+    CHECK(mock.tlbival==511 && mock.tlbiasid==0 && mock.tlbsync==1);
+    mock={};
+    CHECK(ArmSmmu4KSyncContextTlbPages(&io,0x100,7,0x200000,512*UINT64_C(4096),4)==ArmSmmu4KSuccess);
+    CHECK(mock.tlbival==0 && mock.tlbiasid==1 && mock.last_asid==7 && mock.tlbsync==1);
+}
+
+static void hugePool()
+{
+    /* Host tests leave pools unpopulated for small budgets, so verify atomic miss/fallback and synchronized snapshots. */
+    GpuHugePool pool;
+    CHECK(pool.start(36,UINT64_C(256)<<20)==kIOReturnSuccess);
+    GpuHugeChunk *c2m=nullptr;
+    GpuSubChunk *c64k=nullptr;
+    CHECK(!pool.take(1,&c2m,1,&c64k));
+    const GpuHugePoolStats st=pool.stats();
+    CHECK(st.total_2m==0 && st.lent_2m==0 && st.misses_2m==1 && st.misses_64k==0);
+
+    GpuMemory mem;
+    CHECK(mem.create(UINT64_C(3)<<20,36,true,&pool)==kIOReturnSuccess);
+    CHECK(!mem.wireFromPool() && !mem.hasPooledBacking());
+    CHECK(mem.wire()==kIOReturnSuccess && mem.descriptor()!=nullptr && !mem.hasPooledBacking());
+    CHECK(mem.bytes()==(UINT64_C(3)<<20));
+    mem.release();
+
+    /* Exercise createBo() pre-wire miss -> pageable fallback and purge -> re-wire stability with tight budget. */
+    Rig rig(UINT64_C(64)<<20);
+    Client a(rig);
+    const GpuBoCreated bo=a.bo(UINT64_C(3)<<20,GpuBoNoCpu|GpuBoCached);
+    CHECK(bo.handle && bo.iova && bo.bytes==(UINT64_C(3)<<20));
+    uint32_t before=0;
+    CHECK(!rig.device.setBoState(a.c,{bo.handle,GpuBoEmpty,0},&before));
+    CHECK(!rig.device.setBoState(a.c,{bo.handle,GpuBoKeep,0},&before));
+    CHECK(!rig.device.closeHandle(a.c,bo.handle));
+    const ArmSmmu4KPagedCounters sc=rig.space.counters();
+    CHECK(sc.blocks_2m==0 && sc.cont_64k==0);
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -1478,6 +1540,7 @@ int main()
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();
     waiting();polledFence();sharedEvents();sharedEventWaits();sharedEventRefused();sharedEventRace();sharedEventAbandoned();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
+    tlbInvalidation();hugePool();
     HostShutdown();
     if(!failures)std::puts("gpu device: ok");
     return failures!=0;
